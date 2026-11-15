@@ -1,0 +1,115 @@
+/**
+ * context.ts — 把项目状态渲染成每步注入的那一小段（纯函数，便于单测）
+ *
+ * ## 设计判据
+ *
+ * **① 每步都注入，所以每个字都要付租金。**
+ *   主人 2026-11-15：「设计插件时应该是想着为初始状态的你服务，尽可能少的注入——
+ *   事实上完全可以做到而且不损失信息，做到无效 token 尽可能少。」
+ *   ⇒ 只给**现在这一轮要用的**：对象是什么、我的任务、下一步可做什么、卡在哪。
+ *     全量任务列表、历史、决策都不进注入——那些用 `project_list_tasks` 按需查。
+ *
+ * **② 判据不重复。**「不许自己宣布干完了」是 AGENTS.md §3.2 的判据，这里只报**机制事实**：
+ *   完成要走 `project_complete_task` 且带证据。两句话不同：一句是要求，一句是接口。
+ *
+ * **③ 没有项目关联 ⇒ 返回空串，不注入。** 空话比没有更糟，它占位又零信息。
+ */
+import type { SessionLink, Task } from './store.ts'
+
+export interface SnapshotView {
+  projectId: string
+  title: string
+  goal: string
+  goalSource: string
+  counts?: {
+    total?: number
+    completed?: number
+    active?: number
+    review?: number
+    blocked?: number
+    ready?: number
+  }
+  nextReadyTasks?: { taskId: string; title: string; status?: string }[]
+  activeTasks?: { taskId: string; title: string; status?: string; ownerSessionId?: string | null }[]
+  blockedTasks?: { taskId: string; title: string }[]
+}
+
+export interface RenderInput {
+  snapshot: SnapshotView
+  link: SessionLink
+  /** 这个 session 名下的任务（owner 是自己且未完成）；没有则 null */
+  myTask: Task | null
+}
+
+/**
+ * 角色标签：root 与 worker 看到的提示不该一样。
+ *
+ * 三段信息，**只有非常规的才显示**（每步注入，每个字付租金）：
+ * `root|worker`（必显，决定我能不能派活）· `role`（项目内角色，`worker` 是默认值故省略）·
+ * `agentPreset`（DSH 的 preset 名）。
+ * ⚠ `role` 与 `agentPreset` 是两个字段：前者是项目内分工（lead / worker / reviewer），
+ * 后者是 DSH 装载的人格 preset。**存了不显示的字段迟早骗人**，所以 role 必须进渲染。
+ *
+ * ⚠ **root 判据用 `role`，不用 `sessionId === rootSessionId`**：子代理拿不到父 session 时
+ * `rootSessionId` 会退化成它自己，于是「自己等于自己的 root」把它判成 root——
+ * 2026-11-15 白纸子代理验收时当场报出来：「project_context 说我是 root·lead，
+ * 而 runtime 说我是被委派的子代理」。身份判错比不注入更糟。
+ */
+function roleLabel(link: SessionLink): string {
+  const isRoot = link.role === 'lead'
+  const parts = [isRoot ? 'root' : 'worker']
+  if (link.role !== '' && link.role !== 'worker' && link.role !== 'lead') parts.push(link.role)
+  if (link.agentPreset !== null && link.agentPreset !== '') parts.push(link.agentPreset)
+  return parts.join(' · ')
+}
+
+export function renderProjectContext(input: RenderInput): string {
+  const { snapshot: s, link, myTask } = input
+  const lines: string[] = []
+
+  // ① 对象定义放最前，且带出处——这是 2026-11-15 栽过的那个坑的正解
+  lines.push(`<project_context project="${s.projectId}">`)
+  lines.push(`目标：${s.goal}`)
+  lines.push(`出处：${s.goalSource}`)
+
+  // ② 进度：一行，够判断「还剩多少」
+  const c = s.counts ?? {}
+  if (typeof c.total === 'number' && c.total > 0) {
+    const parts = [`${c.completed ?? 0}/${c.total} 完成`]
+    if ((c.active ?? 0) > 0) parts.push(`${c.active} 进行中`)
+    if ((c.review ?? 0) > 0) parts.push(`${c.review} 待验收`)
+    if ((c.blocked ?? 0) > 0) parts.push(`${c.blocked} 阻塞`)
+    if ((c.ready ?? 0) > 0) parts.push(`${c.ready} 可开始`)
+    lines.push(`进度：${parts.join(' · ')}`)
+  }
+
+  // ③ 我的身份与我的任务——这是 worker 最需要的两样
+  // 只有 lead 才显示 root session：worker（尤其拿不到父 session 的子代理）显示它只会误导
+  const isLead = link.role === 'lead'
+  lines.push(`你是：${roleLabel(link)}${isLead ? `（root session ${link.rootSessionId}）` : ''}`)
+  if (myTask !== null) {
+    lines.push(`你的任务：${myTask.taskId} ${myTask.title} · ${myTask.status}（revision ${myTask.revision}）`)
+    if (myTask.acceptance.length > 0) lines.push(`验收条件：${myTask.acceptance.join(' / ')}`)
+  } else if (link.assignedTaskId !== null) {
+    lines.push(`你的任务：${link.assignedTaskId}（未取到详情——用 project_list_tasks 查）`)
+  } else {
+    lines.push('你的任务：无（用 project_claim_task 认领一个）')
+  }
+
+  // ④ 下一步可做什么（最多 5 条，快照里已经截断过）
+  const ready = (s.nextReadyTasks ?? []).filter((t) => t.taskId !== myTask?.taskId)
+  if (ready.length > 0) {
+    lines.push(`可开始：${ready.map((t) => `${t.taskId} ${t.title}`).join(' · ')}`)
+  }
+
+  // ⑤ 卡在哪——只报与「我能不能动」有关的
+  const blocked = s.blockedTasks ?? []
+  if (blocked.length > 0) {
+    lines.push(`阻塞：${blocked.map((t) => `${t.taskId} ${t.title}`).join(' · ')}`)
+  }
+
+  // ⑥ 只报机制事实，不重复 AGENTS.md 的判据
+  lines.push('变更用最新 revision；完成走 project_complete_task（要证据）。')
+  lines.push('</project_context>')
+  return lines.join('\n')
+}

@@ -1,0 +1,488 @@
+/**
+ * store.test.mjs — 项目状态中心的判据测试
+ *
+ * ## 这些测试在验什么
+ *
+ * README §3 有六条不变量。**不变量没有测试，就只是注释。**
+ * 每条测试对应一条不变量，测的是「机制真的会拦住」，不是「代码跑得通」。
+ *
+ * | 不变量 | 测试 |
+ * |---|---|
+ * | ① 事件与投影同事务 | `CAS 冲突不留脏事件` |
+ * | ② revision CAS 不是最后写入者赢 | `同一 revision 认领两次` / `两个 session 抢同一任务` |
+ * | ③ ready 是推导值 | `不许直设 ready` / `依赖完成自动 ready` |
+ * | ④ goal_source 必填无默认值 | `缺 goalSource 必须拒` |
+ * | ⑤ completed 只能经 completeTask | `不许直设 completed` / `review 但证据空` |
+ * | ⑥ 压缩后重新注入 | 不在此文件（要运行时，见 README §6.3） |
+ *
+ * 跑：`node --test "tests/*.test.mjs"`（Node 24，`node:sqlite` 内置）
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { openStateDb } from '../lib/db.js'
+import { ProjectStore, StateError, StaleRevisionError } from '../lib/store.js'
+import { renderProjectContext } from '../lib/context.js'
+
+/** 每条测试一个独立内存库——测试之间不共享状态，失败不互相污染。 */
+function fresh() {
+  const db = openStateDb(':memory:')
+  return { db, store: new ProjectStore(db) }
+}
+
+const PROJECT = {
+  projectId: 'P001',
+  title: '测试项目',
+  goal: '验证状态中心的不变量',
+  goalSource: 'tests/store.test.mjs:1',
+}
+
+/** 建好一个项目 + 一个注册好的 session，返回常用句柄。 */
+function setup() {
+  const { db, store } = fresh()
+  store.createProject(PROJECT)
+  store.registerSession({ sessionId: 'S100', projectId: 'P001', rootSessionId: 'S100', role: 'lead' })
+  return { db, store }
+}
+
+// ─────────────────── 不变量 ④：goal_source 必填无默认值 ───────────────────
+
+test('建项目缺 goalSource 必须拒（脑补的 goal 和原文长得一样，无法区分）', () => {
+  const { store } = fresh()
+  assert.throws(
+    () => store.createProject({ ...PROJECT, goalSource: '' }),
+    (error) => error instanceof StateError && /goalSource/.test(error.message),
+  )
+  // 空白串也算缺——`' '` 不是出处
+  assert.throws(() => store.createProject({ ...PROJECT, goalSource: '   ' }), StateError)
+  // 拒绝之后库里不该留下半个项目
+  assert.equal(store.getProject('P001'), null)
+})
+
+test('goal 为空也拒（说不清这项目在做什么就不该建）', () => {
+  const { store } = fresh()
+  assert.throws(() => store.createProject({ ...PROJECT, goal: '  ' }), StateError)
+})
+
+test('重复建同一项目拒', () => {
+  const { store } = setup()
+  assert.throws(() => store.createProject(PROJECT), (e) => e instanceof StateError && /已存在/.test(e.message))
+})
+
+// ─────────────────── 不变量 ③：ready 是推导值，不是可设状态 ───────────────────
+
+test('依赖未完成 ⇒ 建出 draft；依赖完成后自动转 ready', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '第一步' })
+  const t2 = store.createTask({ taskId: 'T2', projectId: 'P001', title: '第二步', dependencies: ['T1'] })
+
+  assert.equal(t2.status, 'draft', '依赖没完成就该是 draft')
+  assert.equal(t2.depsSatisfied, false)
+  assert.equal(t2.ready, false)
+
+  // T1 走完整生命周期：claim → review → complete
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'review' })
+  store.completeTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 2, evidence: ['tests:1 通过'] })
+
+  const after = store.getTask('T2')
+  assert.equal(after.status, 'ready', '依赖完成后必须自动解锁')
+  assert.equal(after.ready, true)
+})
+
+test('不许把状态直设成 ready（它由依赖推导）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  assert.throws(
+    () => store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0, status: 'ready' }),
+    (e) => e instanceof StateError && /不可由模型设置/.test(e.message),
+  )
+})
+
+test('悬空依赖拒（别建指向不存在任务的依赖）', () => {
+  const { store } = setup()
+  assert.throws(
+    () => store.createTask({ taskId: 'T2', projectId: 'P001', title: 'x', dependencies: ['T9'] }),
+    (e) => e instanceof StateError && /不存在/.test(e.message),
+  )
+})
+
+// ─────────────────── 不变量 ②：revision CAS，不是最后写入者赢 ───────────────────
+
+test('同一 revision 认领两次 ⇒ 第二次 StaleRevisionError', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+
+  const first = store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  assert.equal(first.status, 'claimed')
+  assert.equal(first.revision, 1)
+
+  // 拿着过期的 revision 再来一次——必须拒，不能「最后写入者赢」
+  assert.throws(
+    () => store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 }),
+    (e) => e instanceof StaleRevisionError && e.expected === 0,
+  )
+})
+
+test('两个 session 抢同一任务：只有一个有效认领成功', () => {
+  const { store } = setup()
+  store.registerSession({ sessionId: 'S200', projectId: 'P001', rootSessionId: 'S100', role: 'worker' })
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+
+  // 第二个占的人被所有权拦住（不是静默抢走）
+  assert.throws(
+    () => store.claimTask({ taskId: 'T1', sessionId: 'S200', expectedRevision: 0 }),
+    (e) => e instanceof StateError && /已被 S100 认领/.test(e.message),
+  )
+  assert.equal(store.getTask('T1').ownerSessionId, 'S100', '所有权必须还是 S100')
+})
+
+test('别人不能改我的任务', () => {
+  const { store } = setup()
+  store.registerSession({ sessionId: 'S200', projectId: 'P001', rootSessionId: 'S100' })
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+
+  assert.throws(
+    () => store.updateTask({ taskId: 'T1', sessionId: 'S200', expectedRevision: 1, status: 'blocked' }),
+    (e) => e instanceof StateError && /无权修改/.test(e.message),
+  )
+})
+
+// ─────────────────── 不变量 ①：事件与投影同事务 ───────────────────
+
+test('CAS 冲突不留脏事件（失败的操作不能留下「已发生」的记录）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+
+  const before = store.getEvents('P001').length
+  assert.throws(() => store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 }), StaleRevisionError)
+  const after = store.getEvents('P001').length
+
+  assert.equal(after, before, '事务必须回滚——冲突的认领不许留 TASK_CLAIMED 事件')
+})
+
+test('每次状态变化都留下事件，且事件类型对得上', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'review' })
+  store.completeTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 2, evidence: ['ok'] })
+
+  const types = store.getEvents('P001').map((e) => e.eventType)
+  assert.deepEqual(types, [
+    'PROJECT_CREATED',
+    'SESSION_ATTACHED',
+    'TASK_CREATED',
+    'TASK_CLAIMED',
+    'TASK_REVIEW_REQUESTED',
+    'TASK_COMPLETED',
+  ])
+})
+
+// ─────────────────── 不变量 ⑤：completed 只能经 completeTask ───────────────────
+
+test('不许直接把状态设成 completed', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  assert.throws(
+    () => store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0, status: 'completed' }),
+    (e) => e instanceof StateError && /complete_task/.test(e.message),
+  )
+  assert.equal(store.getTask('T1').status, 'ready', '被拒之后状态不能变')
+})
+
+test('review 但证据为空 ⇒ completeTask 拒', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'review' })
+
+  assert.throws(
+    () => store.completeTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 2, evidence: [] }),
+    (e) => e instanceof StateError && /证据/.test(e.message),
+  )
+  assert.equal(store.getTask('T1').status, 'review')
+})
+
+test('未到 review 就 completeTask 拒（先自证，再申请）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+
+  assert.throws(
+    () => store.completeTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, evidence: ['随便写点什么'] }),
+    (e) => e instanceof StateError && /先报到 review/.test(e.message),
+  )
+})
+
+test('review + 证据 ⇒ completed，证据被合并保留', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({
+    taskId: 'T1',
+    sessionId: 'S100',
+    expectedRevision: 1,
+    status: 'review',
+    evidence: ['中间证据'],
+  })
+  const done = store.completeTask({
+    taskId: 'T1',
+    sessionId: 'S100',
+    expectedRevision: 2,
+    evidence: ['收尾证据'],
+  })
+
+  assert.equal(done.status, 'completed')
+  assert.deepEqual(done.evidence, ['中间证据', '收尾证据'], '证据是累积的，不是覆盖')
+})
+
+// ─────────────────── 快照：可从事件重建 ───────────────────
+
+test('rebuildSnapshot 后与事件计数一致（快照坏了能从事件救回来）', () => {
+  const { db, store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'a' })
+  store.createTask({ taskId: 'T2', projectId: 'P001', title: 'b' })
+  store.createTask({ taskId: 'T3', projectId: 'P001', title: 'c', dependencies: ['T1'] })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'review' })
+  store.completeTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 2, evidence: ['ok'] })
+
+  const truth = store.getSnapshot('P001')
+  assert.equal(truth.counts.total, 3)
+  assert.equal(truth.counts.completed, 1)
+
+  // 人为把快照写坏——模拟「投影与事件不一致」
+  db.prepare('UPDATE project_snapshots SET payload = ? WHERE project_id = ?').run(
+    JSON.stringify({ projectId: 'P001', counts: { total: 999, completed: 0 } }),
+    'P001',
+  )
+
+  const rebuilt = store.rebuildSnapshot('P001')
+  assert.deepEqual(rebuilt.counts, truth.counts, '重建必须还原到与事件一致')
+  assert.equal(rebuilt.snapshot_sequence, truth.snapshot_sequence)
+  // 快照记的事件序号 == 库里事件总数（本项目的）
+  assert.equal(rebuilt.snapshot_sequence, store.getEvents('P001').length > 0
+    ? store.getEvents('P001').at(-1).sequence
+    : 0)
+})
+
+test('快照的 nextReadyTasks 与 listTasks 的 ready 判定一致', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'a' })
+  store.createTask({ taskId: 'T2', projectId: 'P001', title: 'b', dependencies: ['T1'] })
+
+  const snap = store.getSnapshot('P001')
+  const readyFromTasks = store.listTasks('P001').filter((t) => t.ready).map((t) => t.taskId)
+  const readyFromSnap = snap.nextReadyTasks.map((t) => t.taskId)
+
+  assert.deepEqual(readyFromSnap, readyFromTasks, '两处推导必须同源，否则注入会撒谎')
+  assert.deepEqual(readyFromSnap, ['T1'])
+})
+
+// ─────────────────── Session 映射 ───────────────────
+
+test('Session 注册幂等：重复注册只刷新最后活动时间，不重复记事件', () => {
+  const { store } = setup()
+  const before = store.getEvents('P001').length
+  store.registerSession({ sessionId: 'S100', projectId: 'P001', rootSessionId: 'S100', role: 'lead' })
+  const after = store.getEvents('P001').length
+
+  assert.equal(after, before, '幂等注册不该再追加 SESSION_ATTACHED')
+  assert.equal(store.getSessionLink('S100').projectId, 'P001')
+})
+
+test('认领任务会把任务挂到 session 的 assigned_task_id 上', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  assert.equal(store.getSessionLink('S100').assignedTaskId, 'T1')
+})
+
+// ─────────────────── 注入渲染：模型这一轮要看到什么 ───────────────────
+
+test('注入里必须同时有「目标」和「出处」——这是 11-15 事故的直接对策', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '写测试' })
+
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: null,
+  })
+
+  assert.match(text, /<project_context project="P001">/)
+  assert.match(text, /目标：验证状态中心的不变量/)
+  assert.match(text, /出处：tests\/store\.test\.mjs:1/, '没有出处的 goal 必须也显示出来，否则无法区分脑补与原文')
+  assert.match(text, /可开始：T1 写测试/)
+  assert.match(text, /<\/project_context>/)
+})
+
+test('worker 与 root 看到的身份标签不同；有任务时报任务和验收条件', () => {
+  const { store } = setup()
+  store.createTask({
+    taskId: 'T1',
+    projectId: 'P001',
+    title: '写测试',
+    acceptance: ['六条不变量全绿', 'npm test exit 0'],
+  })
+  const task = store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+
+  const rootText = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: task,
+  })
+  assert.match(rootText, /你是：root（root session S100）/)
+  assert.match(rootText, /你的任务：T1 写测试 · claimed（revision 1）/)
+  assert.match(rootText, /验收条件：六条不变量全绿 \/ npm test exit 0/)
+  // 自己的任务不该同时出现在「可开始」里
+  assert.doesNotMatch(rootText, /可开始：T1/)
+
+  store.registerSession({ sessionId: 'S200', projectId: 'P001', rootSessionId: 'S100', agentPreset: 'developer' })
+  const workerText = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S200'),
+    myTask: null,
+  })
+  assert.match(workerText, /你是：worker · developer/)
+  assert.doesNotMatch(workerText, /root session/, 'worker 不该看到 root session 行（那是误导）')
+
+  // 空话比没有更糟：不重复 AGENTS.md 的判据，只报机制事实
+  assert.doesNotMatch(workerText, /不得自行假设/, '注入里不该有「要求」，只该有「接口」')
+})
+
+test('子代理拿不到父 session 时不能冒充 root（rootSessionId 退化会骗人）', () => {
+  const { store } = setup()
+  // 模拟 autoAttach 的真实退化：拿不到 parentSession ⇒ rootSessionId 退化成自己，但 role=worker
+  store.registerSession({
+    sessionId: 'S-SUB',
+    projectId: 'P001',
+    rootSessionId: 'S-SUB', // 退化：指向自己
+    role: 'worker',
+    auto: true,
+  })
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S-SUB'),
+    myTask: null,
+  })
+
+  assert.match(text, /你是：worker/)
+  assert.doesNotMatch(text, /你是：root/, 'root 判据必须用 role，不能用 sessionId === rootSessionId')
+  assert.doesNotMatch(text, /root session/, '身份不确定时宁可不显示，也不能显示错的')
+  // 但项目与可做的事仍然要给——身份判错不该连带把上下文也丢掉
+  assert.match(text, /目标：验证状态中心的不变量/)
+})
+
+test('阻塞任务会出现在注入里（我能不能动，看这一行）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '卡住的活' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'blocked', note: '等外部接口' })
+
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: store.getTask('T1'),
+  })
+  assert.match(text, /阻塞：T1 卡住的活/)
+})
+
+// ─────────────── 自动关联：session→project 靠工作目录，不靠模型想起来 ───────────────
+
+test('按工作目录找项目：子目录算命中，且取最具体的那个', () => {
+  const { store } = fresh()
+  store.createProject({ ...PROJECT, workspace: 'E:/alice' })
+  store.createProject({
+    projectId: 'P002',
+    title: '子项目',
+    goal: '验证最具体优先',
+    goalSource: 'test:2',
+    workspace: 'E:/alice/self-plugins',
+  })
+
+  // 子目录命中两个（ancestor + 更具体），必须取 workspace 更长的
+  const hits = store.findProjectsByWorkspace('E:/alice/self-plugins/dsh-project-state/src')
+  assert.deepEqual(hits.map((p) => p.projectId), ['P002', 'P001'], '更具体的排前面')
+
+  // 不属于任何项目的目录 ⇒ 空（不猜一个给出去）
+  assert.deepEqual(store.findProjectsByWorkspace('D:/别的盘'), [])
+  // 空 cwd 也不能匹配到根项目
+  assert.deepEqual(store.findProjectsByWorkspace(''), [])
+})
+
+test('路径匹配对大小写与分隔符不敏感（Windows 盘符大小写不稳定）', () => {
+  const { store } = fresh()
+  store.createProject({ ...PROJECT, workspace: 'E:\\alice\\nested' })
+  assert.equal(store.findProjectsByWorkspace('e:/ALICE/nested/sub').length, 1)
+  assert.equal(store.findProjectsByWorkspace('E:\\alice\\nested').length, 1)
+  // 前缀相似但不同目录不能命中（`/nested2` 不是 `/nested` 的子目录）
+  assert.equal(store.findProjectsByWorkspace('E:/alice/nested2').length, 0)
+})
+
+test('同一工作目录不许挂两个项目（否则自动关联会指错对象）', () => {
+  const { store } = fresh()
+  store.createProject({ ...PROJECT, workspace: 'E:/alice/x' })
+  assert.throws(
+    () =>
+      store.createProject({
+        projectId: 'P002',
+        title: '撞车',
+        goal: 'g',
+        goalSource: 'test:3',
+        workspace: 'E:/alice/x/',
+      }),
+    (e) => e instanceof StateError && /占用/.test(e.message),
+  )
+})
+
+test('workspace 缺省为 null，且不参与匹配', () => {
+  const { store } = setup()
+  assert.equal(store.getProject('P001').workspace, null)
+  assert.deepEqual(store.findProjectsByWorkspace('E:/alice'), [], '没有 workspace 的项目不能被自动挂上')
+})
+
+test('自动关联的事件必须标 auto=true（区分「模型说的」与「机制判的」）', () => {
+  const { store } = setup()
+  // setup 里那次是显式注册（auto 未给 ⇒ false）
+  const explicit = store.getEvents('P001').find((e) => e.eventType === 'SESSION_ATTACHED')
+  assert.equal(explicit.data.auto, false)
+
+  store.registerSession({
+    sessionId: 'S900',
+    projectId: 'P001',
+    rootSessionId: 'S900',
+    role: 'lead',
+    auto: true,
+  })
+  const events = store.getEvents('P001').filter((e) => e.eventType === 'SESSION_ATTACHED')
+  assert.equal(events.length, 2)
+  assert.equal(events.at(-1).data.auto, true, '自动挂上的关联必须与模型主动建立的区分开')
+})
+
+// ─────────────── 报错必须指向真因 ───────────────
+
+test('缺 revision / revision 不是整数 ⇒ 报参数错，不能伪装成并发冲突', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+
+  // 2026-11-15 实测：把参数名写成 expectedRevision（schema 里叫 revision），
+  // Number(undefined) === NaN ⇒ SQL 里 revision = NaN 永不匹配 ⇒ 报「revision NaN 已过期」，
+  // 把一个「参数写错了」伪装成「别的 Agent 抢先改了」。
+  for (const bad of [undefined, null, Number.NaN, -1, 1.5, '0']) {
+    assert.throws(
+      () => store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: bad }),
+      (e) => e instanceof StateError && /revision 不是有效整数/.test(e.message),
+      `expectedRevision=${String(bad)} 必须报参数错，不能报 StaleRevisionError`,
+    )
+  }
+  // 报错之后任务状态不能变（参数错不该有副作用）
+  assert.equal(store.getTask('T1').status, 'ready')
+  assert.equal(store.getEvents('P001').filter((e) => e.eventType === 'TASK_CLAIMED').length, 0)
+})
+
