@@ -76,6 +76,70 @@ function countLinesUpTo(abs: string, limit: number): number {
 }
 
 /**
+ * 读文件**头尾两端**的「第一个 / 最后一个含日期（YYYY-MM-DD）的行」，返回各自的日期串。
+ *
+ * ## 为什么只读两端（2026-11-16）
+ *
+ * `min_lines:<path>:1000` 是弱判据：一份 1,000 行的文件可能是**残缺样本**——
+ * 比如目标要 8 万行、时间跨度 6 年，而实际只有最近 3 天的 1,000 行，`min_lines` 照样报
+ * 已验（exp-03 实测：5 行 vs 1000 行要求差 250 倍，但「碰巧过 1000 行」是结构性问题）。
+ * 时间跨度判据能抓住这一类，而它**只需要读两端各 64KB**——验收必须廉价，不许为了判据
+ * 把 8 万行数据全解析一遍（那会让 `completeTask` 的 SQL 事务被 IO 拖长）。
+ *
+ * ## 它治不了什么（诚实标注）
+ *
+ * 只读两端 ⇒ **中间有大洞查不出来**（首末日期都对，中间缺半年）。那需要全量扫描，
+ * 代价完全不同，留给独立的 `max_gap_min` 判据（本版未实现）。
+ * ⇒ 本判据的定位是「防残缺样本」，不是「防所有数据质量问题」。
+ */
+function readHeadTailDates(abs: string, windowBytes = 65536): { first: string | null; last: string | null } {
+  const st = statSync(abs, { throwIfNoEntry: false })
+  if (st === undefined || !st.isFile() || st.size === 0) return { first: null, last: null }
+  const RE = /(\d{4}-\d{2}-\d{2})/
+  const fd = openSync(abs, 'r')
+  try {
+    if (st.size <= windowBytes) {
+      // 小文件：一次读完，头尾都用这一份
+      const buf = Buffer.alloc(st.size)
+      readSync(fd, buf, 0, st.size, 0)
+      const lines = buf.toString('utf8').split('\n')
+      let first: string | null = null
+      let last: string | null = null
+      for (const ln of lines) {
+        const m = RE.exec(ln)
+        if (m) { if (first === null) first = m[1]!; last = m[1]! }
+      }
+      return { first, last }
+    }
+    // 文件头：取前 windowBytes，最后一段可能被截断（没读到换行）⇒ 丢掉
+    const headLen = windowBytes
+    const headBuf = Buffer.alloc(headLen)
+    readSync(fd, headBuf, 0, headLen, 0)
+    const headLines = headBuf.toString('utf8').split('\n')
+    headLines.pop()
+    let first: string | null = null
+    for (const ln of headLines) {
+      const m = RE.exec(ln)
+      if (m) { first = m[1]!; break }
+    }
+    // 文件尾：取末 windowBytes，第一段可能从行中截断 ⇒ 丢掉
+    const tailLen = windowBytes
+    const tailBuf = Buffer.alloc(tailLen)
+    readSync(fd, tailBuf, 0, tailLen, st.size - tailLen)
+    const tailLines = tailBuf.toString('utf8').split('\n')
+    tailLines.shift()
+    let last: string | null = null
+    for (const ln of tailLines) {
+      const m = RE.exec(ln)
+      if (m) last = m[1]!
+    }
+    return { first, last }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/**
  * 判定一组验收条件（v4 · 创新点三的核心）。
  *
  * ## 支持的机器可判语法
@@ -84,6 +148,7 @@ function countLinesUpTo(abs: string, limit: number): number {
  * |---|---|
  * | `file:<path>` | 文件存在且非空 |
  * | `min_lines:<path>:<n>` | 文件至少有 n 行 |
+ * | `time_span:<path>:<start>:<end>` | 文件**头尾**的日期覆盖 [start, end]（YYYY-MM-DD，只读两端 64KB） |
  * | `json_key:<path>:<key>` | 文件是 JSON 对象且含该顶层键 |
  *
  * 其余一律 `unsupported`（声明性条件）。
@@ -146,6 +211,68 @@ export function evaluateAcceptance(conditions: string[], workspace: string | nul
           return { condition: cond, state: 'missing', detail: `JSON 缺少顶层键 ${key}：${abs}` }
         }
         return { condition: cond, state: 'ok', detail: `${abs} 含键 ${key}` }
+      }
+
+      if (cond.startsWith('time_span:')) {
+        // 从右往左切两次：先切出 end，再切出 start，剩下的是 path。
+        // 必须从右切——Windows 盘符含冒号（C:\...），从左切会把路径切碎。
+        const rest = cond.slice('time_span:'.length)
+        const cutEnd = rest.lastIndexOf(':')
+        const cutStart = cutEnd > 0 ? rest.lastIndexOf(':', cutEnd - 1) : -1
+        if (cutStart <= 0 || cutEnd <= cutStart) {
+          return {
+            condition: cond,
+            state: 'unsupported',
+            detail: '语法应为 time_span:<path>:<start>:<end>（日期 YYYY-MM-DD）',
+          }
+        }
+        const pathArg = rest.slice(0, cutStart)
+        const startArg = rest.slice(cutStart + 1, cutEnd)
+        const endArg = rest.slice(cutEnd + 1)
+        const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+        if (!DATE_RE.test(startArg) || !DATE_RE.test(endArg)) {
+          return {
+            condition: cond,
+            state: 'unsupported',
+            detail: `起止日期须为 YYYY-MM-DD：start=${startArg} end=${endArg}`,
+          }
+        }
+        if (startArg > endArg) {
+          return { condition: cond, state: 'unsupported', detail: `起点 ${startArg} 晚于终点 ${endArg}` }
+        }
+        const abs = resolveAcceptancePath(pathArg, workspace)
+        const st = statSync(abs, { throwIfNoEntry: false })
+        if (st === undefined) return { condition: cond, state: 'missing', detail: `文件不存在：${abs}` }
+        if (!st.isFile()) return { condition: cond, state: 'missing', detail: `不是常规文件：${abs}` }
+        const { first, last } = readHeadTailDates(abs)
+        // 读不到日期 ⇒ 判不了 ⇒ **不通过**（fail-closed：判不了不等于通过）
+        if (first === null || last === null) {
+          return {
+            condition: cond,
+            state: 'missing',
+            detail: `头尾 64KB 内找不到 YYYY-MM-DD 日期：${abs}（首=${first ?? '—'} 末=${last ?? '—'}）`,
+          }
+        }
+        // YYYY-MM-DD 字典序 = 时间序，可直接字符串比较
+        if (first > startArg) {
+          return {
+            condition: cond,
+            state: 'missing',
+            detail: `首行日期 ${first} 晚于要求起点 ${startArg}：${abs}`,
+          }
+        }
+        if (last < endArg) {
+          return {
+            condition: cond,
+            state: 'missing',
+            detail: `末行日期 ${last} 早于要求终点 ${endArg}：${abs}`,
+          }
+        }
+        return {
+          condition: cond,
+          state: 'ok',
+          detail: `${abs} 覆盖 ${first} → ${last}（要求 ${startArg} → ${endArg}）`,
+        }
       }
 
       return { condition: cond, state: 'unsupported', detail: '声明性条件（无机器可判语法）' }

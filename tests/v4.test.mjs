@@ -176,6 +176,109 @@ test('min_lines 的路径含 Windows 盘符冒号也能正确切开（从右往�
   }
 })
 
+test('time_span 抓住 min_lines 抓不到的残缺样本 —— 本判据存在的理由', () => {
+  const ws = tmpWorkspace()
+  try {
+    // 残缺样本：1000 行达标，但时间只覆盖 2026-11-01 → 2026-11-10（10 天）
+    const lines = ['ts,close']
+    for (let d = 1; d <= 10; d += 1) {
+      const day = `2026-11-${String(d).padStart(2, '0')}`
+      for (let k = 0; k < 100; k += 1) lines.push(`${day},100`)
+    }
+    writeFileSync(path.join(ws, 'partial.csv'), lines.join('\n') + '\n')
+    const { store } = setup(ws)
+
+    // ① min_lines 单独用 = 假绿：1000 行达标
+    const t1 = taskAtReview(store, { acceptance: ['min_lines:partial.csv:1000'] })
+    assert.equal(finish(store, t1.taskId).verification, 'verified')
+
+    // ② 同一个文件 + time_span：被判不通过（要求覆盖 2023→2026，实际只有 10 天）
+    const t2 = taskAtReview(store, {
+      acceptance: ['min_lines:partial.csv:1000', 'time_span:partial.csv:2023-01-01:2026-11-13'],
+    })
+    assert.throws(() => finish(store, t2.taskId), (e) => /首行日期 .* 晚于要求起点/.test(e.message))
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('time_span 覆盖到位 ⇒ 通过；末行早于终点 ⇒ 拒绝', () => {
+  const ws = tmpWorkspace()
+  try {
+    writeFileSync(path.join(ws, 'full.csv'), 'h\n2023-01-05,a\n2026-11-13,b\n')
+    // 起点写数据实际首日（2023-01-05）：判据严格，容差须由调用方显式给出，不由工具放宽
+    const ok = evaluateAcceptance(['time_span:full.csv:2023-01-05:2026-11-13'], ws)
+    assert.equal(ok[0].state, 'ok', `期望 ok，实际 ${JSON.stringify(ok[0])}`)
+
+    // 终点要求更晚 ⇒ 末行不够
+    const short = evaluateAcceptance(['time_span:full.csv:2023-01-05:2026-12-31'], ws)
+    assert.equal(short[0].state, 'missing')
+    assert.match(short[0].detail, /末行日期 2026-11-13 早于要求终点 2026-12-31/)
+
+    // 起点比数据早 ⇒ 首行不够（同一份文件的另一侧严格性）
+    const early = evaluateAcceptance(['time_span:full.csv:2023-01-01:2026-11-13'], ws)
+    assert.equal(early[0].state, 'missing')
+    assert.match(early[0].detail, /首行日期 2023-01-05 晚于要求起点 2023-01-01/)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('time_span 跨 64KB 窗口：大文件只读头尾也能取到正确日期', () => {
+  const ws = tmpWorkspace()
+  try {
+    // 约 2000 行 x 60 字节 ≈ 120KB > 64KB 窗口，强制走「只读头尾」分支
+    const lines = ['ts,value']
+    for (let i = 0; i < 1000; i += 1) lines.push('2022-06-15,0000000000000000000000000000000000000000')
+    for (let i = 0; i < 1000; i += 1) lines.push('2025-03-20,0000000000000000000000000000000000000000')
+    const body = lines.join('\n') + '\n'
+    assert.ok(body.length > 65536, `样本需超 64KB，实际 ${body.length}`)
+    writeFileSync(path.join(ws, 'big.csv'), body)
+
+    const r = evaluateAcceptance(['time_span:big.csv:2022-06-15:2025-03-20'], ws)
+    assert.equal(r[0].state, 'ok', `期望 ok，实际 ${JSON.stringify(r[0])}`)
+    assert.match(r[0].detail, /2022-06-15 → 2025-03-20/)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('time_span fail-closed：找不到日期 / 语法错 / 路径不存在 都不算通过', () => {
+  const ws = tmpWorkspace()
+  try {
+    writeFileSync(path.join(ws, 'nodate.csv'), 'a,b\n1,2\n')
+    const noDate = evaluateAcceptance(['time_span:nodate.csv:2023-01-01:2026-11-13'], ws)
+    assert.equal(noDate[0].state, 'missing')
+    assert.match(noDate[0].detail, /头尾 64KB 内找不到/)
+
+    const badSyntax = evaluateAcceptance(['time_span:only-two:parts'], ws)
+    assert.equal(badSyntax[0].state, 'unsupported')
+
+    const badDate = evaluateAcceptance(['time_span:x.csv:2023/01/01:2026-11-13'], ws)
+    assert.equal(badDate[0].state, 'unsupported')
+
+    const reversed = evaluateAcceptance(['time_span:x.csv:2026-11-13:2023-01-01'], ws)
+    assert.equal(reversed[0].state, 'unsupported')
+
+    const missing = evaluateAcceptance(['time_span:nope.csv:2023-01-01:2026-11-13'], ws)
+    assert.equal(missing[0].state, 'missing')
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('time_span 的路径含 Windows 盘符冒号也能正确切开（从右往左切两次）', () => {
+  const ws = tmpWorkspace()
+  try {
+    const abs = path.join(ws, 'C-like-span.csv')
+    writeFileSync(abs, '2023-01-01,a\n2026-11-13,b\n')
+    const results = evaluateAcceptance([`time_span:${abs}:2023-01-01:2026-11-13`], null)
+    assert.equal(results[0].state, 'ok', `期望 ok，实际 ${JSON.stringify(results[0])}`)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
 test('json_key 命中 ⇒ 通过；缺键 ⇒ 拒绝（manifest 可被机器检）', () => {
   const ws = tmpWorkspace()
   try {
