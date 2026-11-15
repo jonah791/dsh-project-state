@@ -31,7 +31,13 @@ export interface SnapshotView {
   }
   nextReadyTasks?: { taskId: string; title: string; status?: string }[]
   activeTasks?: { taskId: string; title: string; status?: string; ownerSessionId?: string | null }[]
-  blockedTasks?: { taskId: string; title: string }[]
+  /** 阻塞任务（v3 起带三件套——渲染判据只用 `reviewAt`，`nextAction` 到期时一并显示） */
+  blockedTasks?: {
+    taskId: string
+    title: string
+    nextAction?: string | null
+    reviewAt?: string | null
+  }[]
 }
 
 export interface RenderInput {
@@ -113,10 +119,34 @@ export function renderProjectContext(input: RenderInput): string {
     lines.push(`可开始：${ready.map((t) => `${t.taskId} ${t.title}`).join(' · ')}`)
   }
 
-  // ⑤ 卡在哪——只报与「我能不能动」有关的
+  /**
+   * ⑤ 卡在哪——**只在该出声时出声**（v3）。
+   *
+   * 依据：DevNous（IST 2026）把「观察但不出声」（NO_ACTION）与「静默更新」
+   * （UPDATE_CONTEXT）分成两个独立动作；我的对应是——**阻塞任务只在复查时刻到了才展开**。
+   *
+   * 每步一行不变的「阻塞：ps-lease…」是纯租金：它不改变我这一轮的动作，却让
+   * 「我还欠着什么」这个判断长期悬着（与 2026-11-15 修掉的「已完成任务仍占你的任务行」
+   * 是同一个毛病）。
+   *
+   * ⚠ **不展开 ≠ 不知道**：进度行里的「N 阻塞」永远可见——那才是 NO_ACTION 的正确形态
+   * （知道有，但不展开）。要看全量用 `project_list_tasks`。
+   * ⚠ 容错方向：`reviewAt` 缺失或解析失败 ⇒ **当到期**（宁可出声，也不静默吞掉一条阻塞）。
+   */
   const blocked = s.blockedTasks ?? []
-  if (blocked.length > 0) {
-    lines.push(`阻塞：${blocked.map((t) => `${t.taskId} ${t.title}`).join(' · ')}`)
+  const blockNow = Date.now()
+  const dueBlocked = blocked.filter((t) => {
+    const at = t.reviewAt
+    if (at === undefined || at === null || at === '') return true
+    const ms = Date.parse(at)
+    return Number.isNaN(ms) || ms <= blockNow
+  })
+  if (dueBlocked.length > 0) {
+    const shown = dueBlocked.map((t) => {
+      const next = t.nextAction
+      return `${t.taskId} ${t.title}${next !== undefined && next !== null && next !== '' ? `（下一步：${next}）` : ''}`
+    })
+    lines.push(`阻塞：${shown.join(' · ')}`)
   }
 
   // ⑥ 只报机制事实，不重复 AGENTS.md 的判据

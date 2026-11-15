@@ -111,6 +111,35 @@ function taskLine(t: Task): string {
 }
 
 /**
+ * 把「何时再看」解析成绝对 ISO 时刻（v3）。
+ *
+ * 接受 ISO 时刻与相对写法 `+30m` / `+2h` / `+1d` / `+1w`。
+ *
+ * **为什么必须解析成绝对值**：`reviewAt` 是**判据性**的——注入层按它判「这条阻塞该不该
+ * 出声」。存相对写法会让「什么时候到期」随「何时读取」漂移（同一个 `+2h`，今天读是两
+ * 小时后、明天读还是两小时后 ⇒ 永远不到期）。这条教训与记忆插件的 `reviewAfter` 同源。
+ *
+ * **非法值 fail-loud**：这是工具参数路径（我此刻的意图），静默兜底成「永不复查」会让
+ * 一条阻塞变成静默的——正是 v2 的毛病。数据路径（读旧库）才走容错。
+ */
+function parseReviewAt(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (s === '') throw new StateError('reviewAt 不能为空——它就是「何时再看」，缺了这条阻塞会永远不出声')
+  const rel = /^\+(\d+)([mhdw])$/.exec(s)
+  if (rel !== null) {
+    const n = Number(rel[1])
+    const unit = rel[2]
+    const per = unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : unit === 'd' ? 86_400_000 : 604_800_000
+    return new Date(Date.now() + n * per).toISOString()
+  }
+  const ms = Date.parse(s)
+  if (Number.isNaN(ms)) {
+    throw new StateError(`reviewAt 认不出：${JSON.stringify(raw)}（接受 ISO 时刻，或 +30m / +2h / +1d / +1w）`)
+  }
+  return new Date(ms).toISOString()
+}
+
+/**
  * 对外 Service：**只暴露一个方法**。
  *
  * ## 为什么要有它
@@ -182,7 +211,9 @@ export function apply(ctx: Context, config: Config): void {
           .filter((t) => t.ready)
           .slice(0, 5)
           .map((t) => ({ taskId: t.taskId, title: t.title, status: t.status })),
-        blockedTasks: tasks.filter((t) => t.status === 'blocked').map((t) => ({ taskId: t.taskId, title: t.title })),
+        blockedTasks: tasks
+          .filter((t) => t.status === 'blocked')
+          .map((t) => ({ taskId: t.taskId, title: t.title, nextAction: t.nextAction, reviewAt: t.reviewAt })),
       }
     },
   } satisfies ProjectStateService)
@@ -468,8 +499,14 @@ export function apply(ctx: Context, config: Config): void {
             lines.push(`可开始：${snap.nextReadyTasks.map((t: any) => `${t.taskId} ${t.title}`).join(' · ')}`)
           if ((snap.activeTasks ?? []).length > 0)
             lines.push(`进行中：${snap.activeTasks.map((t: any) => `${t.taskId}[${t.status}]${t.ownerSessionId ? ' @' + t.ownerSessionId : ''}`).join(' · ')}`)
-          if ((snap.blockedTasks ?? []).length > 0)
-            lines.push(`阻塞：${snap.blockedTasks.map((t: any) => `${t.taskId} ${t.title}`).join(' · ')}`)
+          if ((snap.blockedTasks ?? []).length > 0) {
+            // 主动查询看**全量**，不走注入层「到期才出声」的判据——查的时候我就想知道全部。
+            // 显式标出复查时刻：它是「这条什么时候会自己冒到注入里」的答案。
+            const rows = (snap.blockedTasks as { taskId: string; title: string; reviewAt?: string | null }[]).map(
+              (t) => `${t.taskId} ${t.title}${t.reviewAt !== undefined && t.reviewAt !== null ? `（复查 ${t.reviewAt}）` : ''}`,
+            )
+            lines.push(`阻塞：${rows.join(' · ')}`)
+          }
           return { text: lines.join('\n') }
         } catch (e) {
           return { text: renderError(e) }
@@ -648,14 +685,19 @@ export function apply(ctx: Context, config: Config): void {
       output: textOut(),
       execute: (async (args: any) => {
         try {
+          const reviewAt = parseReviewAt(args.reviewAt)
           const t = store.updateTask({
             taskId: args.taskId,
             sessionId: args.sessionId,
             expectedRevision: Number(args.revision),
             status: 'blocked',
-            note: `卡在：${args.reason}｜下一步：${args.nextAction}｜复查：${args.reviewAt}`,
+            note: `卡在：${args.reason}｜下一步：${args.nextAction}｜复查：${reviewAt}`,
+            blocked: { reason: args.reason, nextAction: args.nextAction, reviewAt },
           })
-          return { text: `✅ 已报阻塞 ${taskLine(t)}\n卡在：${args.reason}\n下一步：${args.nextAction}\n复查：${args.reviewAt}` }
+          return {
+            text: `✅ 已报阻塞 ${taskLine(t)}\n卡在：${args.reason}\n下一步：${args.nextAction}\n复查：${reviewAt}`
+              + '\n（到期前它不会出现在每一步的注入里——只有「N 阻塞」那个计数会一直可见）',
+          }
         } catch (e) {
           return { text: renderError(e) }
         }

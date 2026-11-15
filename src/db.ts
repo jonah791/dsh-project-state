@@ -26,8 +26,24 @@ import { DatabaseSync } from 'node:sqlite'
  * 最可靠的判据是「这个 session 的工作目录属于哪个项目」——我这台机器上有两个工程
  * （`E:\alice` 与 `C:\...\assassin_system`），只靠「唯一 active 项目」猜会指错对象，
  * 而**指错对象比不注入更糟**（注入本来就为治「前提失真」）。
+ *
+ * v3（2026-11-15）：`project_tasks` 增 `blocked_reason` / `next_action` / `review_at` 三列。
+ *
+ * **为什么**：阻塞三件套此前只写进事件日志（`project_events.data.note`，形如
+ * 「卡在：…｜下一步：…｜复查：…」），任务表看不到 ⇒ 每步注入只能报标题，
+ * 报不出「卡在哪、下次做什么、何时该再看」。
+ *
+ * **为什么落表而不是每步读事件**：三样里只有 `review_at` 是**判据性**的——它决定这条
+ * 阻塞该不该出现在这一次注入里。放事件流意味着每步注入都要回溯算一次；放表里一次
+ * 查询就够。且「当前状态」与「历史」本就该分开存（同 `archivedReasonType` 与 `source`
+ * 分离的理由）。
+ *
+ * **依据**：DevNous（IST 2026）把「观察但不出声」（NO_ACTION）与「静默更新」
+ * （UPDATE_CONTEXT）分成两个独立动作。我的对应是——**阻塞任务只在该复查时出声**；
+ * 不到期就静默（否则每步一行不变的「阻塞：…」是纯租金零信息量，还会让
+ * 「我还欠着什么」这个判断长期悬着）。
  */
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 /** 任务状态。`ready` 由依赖计算得出，不允许模型直接设。 */
 export const TASK_STATUSES = [
@@ -147,6 +163,16 @@ export function migrate(db: DatabaseSync): void {
   if (!projectCols.some((c) => c.name === 'workspace')) {
     db.exec('ALTER TABLE projects ADD COLUMN workspace TEXT')
   }
+
+  // ── v3 迁移：project_tasks 阻塞三件套（幂等：逐列查 PRAGMA） ──
+  // 理由见文件头 v3 段：这三样要从事件日志提到任务表，注入才能按 `review_at` 判「该不该出声」。
+  // 存量 blocked 任务三列均为 NULL ⇒ 渲染判据把「无 review_at」当「一直该出声」，
+  // 与迁移前行为一致（不静默吞掉既有阻塞）。
+  const taskCols = db.prepare('PRAGMA table_info(project_tasks)').all() as { name?: string }[]
+  const taskColNames = new Set(taskCols.map((c) => c.name))
+  if (!taskColNames.has('blocked_reason')) db.exec('ALTER TABLE project_tasks ADD COLUMN blocked_reason TEXT')
+  if (!taskColNames.has('next_action')) db.exec('ALTER TABLE project_tasks ADD COLUMN next_action TEXT')
+  if (!taskColNames.has('review_at')) db.exec('ALTER TABLE project_tasks ADD COLUMN review_at TEXT')
 
   const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version') as
     | { value: string }

@@ -32,6 +32,6 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test \"tests/*.test.mjs\""
+    "test": "tsc -p tsconfig.json && node --test \"tests/*.test.mjs\""
   }
 }

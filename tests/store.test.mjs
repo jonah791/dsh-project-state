@@ -383,7 +383,20 @@ test('阻塞任务会出现在注入里（我能不能动，看这一行）', ()
   const { store } = setup()
   store.createTask({ taskId: 'T1', projectId: 'P001', title: '卡住的活' })
   store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
-  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'blocked', note: '等外部接口' })
+  // v3 起 blocked 必须带三件套；这条用**已过期**的复查时刻，保证它一定出声
+  // （未到期那条走另一个用例：★ 未到复查时刻的阻塞不进注入）
+  store.updateTask({
+    taskId: 'T1',
+    sessionId: 'S100',
+    expectedRevision: 1,
+    status: 'blocked',
+    note: '等外部接口',
+    blocked: {
+      reason: '等外部接口',
+      nextAction: '催对接方',
+      reviewAt: new Date(Date.now() - 3_600_000).toISOString(),
+    },
+  })
 
   const text = renderProjectContext({
     snapshot: store.getSnapshot('P001'),
@@ -569,5 +582,126 @@ test('appendEvent 传 undefined 的 actor 不崩（最后一关归一化）', ()
   assert.equal(ev.eventType, 'MANUAL_NOTE')
   assert.equal(ev.actorSessionId, null, 'undefined 必须归一化成 null')
   assert.equal(ev.taskId, null)
+})
+
+// ─────────── v3：阻塞三件套与「只在该出声时出声」 ───────────
+//
+// 这一组的判据都必须**能红**：删掉 context.ts 里的到期过滤，第一条会失败；
+// 删掉 store.ts 的两向硬判据，第四、五条会失败。
+
+/** 手写一份带阻塞任务的最小快照（纯函数测试用，不必落库） */
+function snapshotWithBlocked(blockedTask) {
+  return {
+    projectId: 'P001',
+    title: '测试项目',
+    goal: '验证状态中心的不变量',
+    goalSource: 'tests/store.test.mjs',
+    counts: { total: 1, blocked: 1 },
+    blockedTasks: [blockedTask],
+  }
+}
+
+test('★ 未到复查时刻的阻塞不进注入（知道有，但不展开）', () => {
+  const { store } = setup()
+  const text = renderProjectContext({
+    snapshot: snapshotWithBlocked({
+      taskId: 'T1',
+      title: '等外部',
+      nextAction: '后天再看',
+      reviewAt: new Date(Date.now() + 86_400_000).toISOString(),
+    }),
+    link: store.getSessionLink('S100'),
+    myTask: null,
+  })
+  assert.doesNotMatch(text, /阻塞：/, '未到期就不该出现在注入里——每步一行不变的阻塞是纯租金')
+  assert.match(text, /1 阻塞/, '但「有几条阻塞」必须一直可见：不展开 ≠ 不知道')
+})
+
+test('★ 到了复查时刻 ⇒ 阻塞展开，并带上「下一步」', () => {
+  const { store } = setup()
+  const text = renderProjectContext({
+    snapshot: snapshotWithBlocked({
+      taskId: 'T1',
+      title: '等外部',
+      nextAction: '催对方',
+      reviewAt: new Date(Date.now() - 60_000).toISOString(),
+    }),
+    link: store.getSessionLink('S100'),
+    myTask: null,
+  })
+  assert.match(text, /阻塞：.*T1 等外部/)
+  assert.match(text, /下一步：催对方/, '出声时必须说清下一步，否则只是换个地方干瞪眼')
+})
+
+test('缺 reviewAt 的旧数据（v2 遗留）照常出声——容错方向不许静默吞掉阻塞', () => {
+  const { store } = setup()
+  const text = renderProjectContext({
+    snapshot: snapshotWithBlocked({ taskId: 'T1', title: '遗留阻塞' }),
+    link: store.getSessionLink('S100'),
+    myTask: null,
+  })
+  assert.match(text, /阻塞：.*T1 遗留阻塞/)
+})
+
+test('★ 标 blocked 却不给三件套 ⇒ 抛错（不许造出「不知道为什么卡」的条目）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x', acceptance: [] })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  assert.throws(
+    () =>
+      store.updateTask({
+        taskId: 'T1',
+        sessionId: 'S100',
+        expectedRevision: store.getTask('T1').revision,
+        status: 'blocked',
+      }),
+    /必须带「卡在哪/,
+  )
+  assert.equal(store.getTask('T1').status, 'claimed', '被拒之后状态不能变')
+})
+
+test('★ 非 blocked 却带三件套 ⇒ 抛错（它们会被清空，静默丢弃会让人以为记下了）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x', acceptance: [] })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  assert.throws(
+    () =>
+      store.updateTask({
+        taskId: 'T1',
+        sessionId: 'S100',
+        expectedRevision: store.getTask('T1').revision,
+        status: 'in_progress',
+        blocked: { reason: 'r', nextAction: 'n', reviewAt: new Date().toISOString() },
+      }),
+    /不是 blocked，不能带阻塞三件套/,
+  )
+})
+
+test('三件套落表可读回；解除阻塞时三列清空（当前状态归表，历史归事件）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x', acceptance: [] })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  const iso = '2026-12-01T00:00:00.000Z'
+  const t0 = store.getTask('T1')
+  const blocked = store.updateTask({
+    taskId: 'T1',
+    sessionId: 'S100',
+    expectedRevision: t0.revision,
+    status: 'blocked',
+    blocked: { reason: '卡住的原因', nextAction: '下次的动作', reviewAt: iso },
+  })
+  assert.equal(blocked.blockedReason, '卡住的原因')
+  assert.equal(blocked.nextAction, '下次的动作')
+  assert.equal(blocked.reviewAt, iso)
+
+  const resumed = store.updateTask({
+    taskId: 'T1',
+    sessionId: 'S100',
+    expectedRevision: blocked.revision,
+    status: 'in_progress',
+  })
+  assert.equal(resumed.blockedReason, null, '解除阻塞必须清空，否则「为什么卡着」会有两个答案')
+  assert.equal(resumed.nextAction, null)
+  assert.equal(resumed.reviewAt, null)
 })
 

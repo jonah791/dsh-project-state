@@ -65,6 +65,19 @@ export interface Task {
   acceptance: string[]
   evidence: string[]
   leaseExpiresAt: string | null
+  /**
+   * 阻塞三件套（v3）：`project_block_task` 写入，**解除阻塞 / 完成时清空**。
+   *
+   * **为什么落表而不是只放事件日志**：三样里只有 `reviewAt` 是**判据性**的——它决定这条
+   * 阻塞该不该出现在**这一次**注入里（不到期就静默）。放事件流意味着每步注入都要回溯
+   * 算一次。事件日志仍保留完整历史（`TASK_BLOCKED` 事件），这里是**当前状态的投影**；
+   * 两者分工与 `archivedReasonType` ↔ `source` 的分离同一条理由（去路 ≠ 来路）。
+   */
+  blockedReason: string | null
+  /** 下次要做什么（阻塞时的人话说明） */
+  nextAction: string | null
+  /** 复查时刻（ISO）；`null` = 未设 —— 渲染判据把它当「一直该出声」，与迁移前行为一致 */
+  reviewAt: string | null
   createdAt: string
   updatedAt: string
   /** 推导：依赖是否全部 completed */
@@ -422,6 +435,10 @@ export class ProjectStore {
       acceptance: parseJsonArray(r.acceptance),
       evidence: parseJsonArray(r.evidence),
       leaseExpiresAt: r.lease_expires_at,
+      // v3：阻塞三件套（旧库列为 NULL ⇒ 三个 null，渲染判据把「无 reviewAt」当「一直该出声」）
+      blockedReason: r.blocked_reason ?? null,
+      nextAction: r.next_action ?? null,
+      reviewAt: r.review_at ?? null,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
       depsSatisfied,
@@ -478,6 +495,16 @@ export class ProjectStore {
     status: TaskStatus
     note?: string
     evidence?: string[]
+    /**
+     * 阻塞三件套（v3）：**仅 `status === 'blocked'` 时有意义**。
+     *
+     * 两个方向都是硬判据，不做兜底：
+     * - `status === 'blocked'` 却没给三件套 ⇒ **抛错**（否则表里出现「阻塞但不知道为什么、
+     *   什么时候该再看」的条目，注入只能报标题——那正是 v2 的毛病）；
+     * - `status !== 'blocked'` 却给了三件套 ⇒ **抛错**（解除阻塞时它们会被清空，
+     *   传进来只会被静默丢弃，让人以为记下了）。
+     */
+    blocked?: { reason: string; nextAction: string; reviewAt: string }
   }): Task {
     const task = this.getTaskInner(input.taskId)
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
@@ -492,20 +519,45 @@ export class ProjectStore {
     if (!MODEL_SETTABLE_STATUSES.includes(input.status)) {
       throw new StateError(`状态 ${input.status} 不可由模型设置（ready 由依赖推导）`)
     }
+    // 阻塞三件套的两向硬判据（理由见参数注释）：两个方向都抛错，不做兜底
+    const blocked = input.status === 'blocked' ? input.blocked : undefined
+    if (input.status === 'blocked' && blocked === undefined) {
+      throw new StateError(
+        `把任务 ${input.taskId} 标为 blocked 必须带「卡在哪 / 下一步 / 何时再看」`
+        + '——用 project_block_task（它要求这三项），不要直接改状态',
+      )
+    }
+    if (input.status !== 'blocked' && input.blocked !== undefined) {
+      throw new StateError(`任务 ${input.taskId} 将要变成 ${input.status}，不是 blocked，不能带阻塞三件套`)
+    }
     const ts = nowIso()
     return tx(this.db, () => {
+      // 三列只在 blocked 时有值；转为其他状态时**清空**。
+      // 「当前为什么卡着」只有一个来源（本表），历史归事件日志（`TASK_BLOCKED` 事件的 data）——
+      // 在表里留「最近一次阻塞的原因」会让同一问题有两个答案。
       const res = this.db
         .prepare(
-          `UPDATE project_tasks SET status = ?, revision = revision + 1, updated_at = ?
+          `UPDATE project_tasks SET status = ?, revision = revision + 1, updated_at = ?,
+             blocked_reason = ?, next_action = ?, review_at = ?
            WHERE task_id = ? AND revision = ?`,
         )
-        .run(input.status, ts, input.taskId, input.expectedRevision)
+        .run(
+          input.status,
+          ts,
+          blocked?.reason ?? null,
+          blocked?.nextAction ?? null,
+          blocked?.reviewAt ?? null,
+          input.taskId,
+          input.expectedRevision,
+        )
       if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
       const eventType =
         input.status === 'blocked' ? 'TASK_BLOCKED' : input.status === 'review' ? 'TASK_REVIEW_REQUESTED' : 'TASK_PROGRESS'
       this.appendEventInner(task.projectId, eventType, input.taskId, input.sessionId, {
         status: input.status,
         note: input.note ?? null,
+        // 阻塞三件套同时进事件（历史留全量）；表里那份是**当前投影**，解除时会被清空
+        ...(blocked !== undefined ? { blocked } : {}),
       })
       if (input.evidence !== undefined && input.evidence.length > 0) {
         const merged = [...new Set([...task.evidence, ...input.evidence])]
@@ -699,7 +751,10 @@ export class ProjectStore {
         .map((t) => ({ taskId: t.taskId, title: t.title, status: t.status, ownerSessionId: t.ownerSessionId })),
       blockedTasks: tasks
         .filter((t) => t.status === 'blocked')
-        .map((t) => ({ taskId: t.taskId, title: t.title })),
+        // v3：三件套进快照——注入层只靠 `reviewAt` 判「该不该出声」，
+        // `nextAction` 在出声时一并显示。`blockedReason` 不进快照：它不改变动作
+        // （「我知道它卡着」就够了），要看去 `project_list_tasks`。
+        .map((t) => ({ taskId: t.taskId, title: t.title, nextAction: t.nextAction, reviewAt: t.reviewAt })),
     }
     this.db
       .prepare(
