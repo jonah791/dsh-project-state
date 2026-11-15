@@ -486,3 +486,88 @@ test('缺 revision / revision 不是整数 ⇒ 报参数错，不能伪装成并
   assert.equal(store.getEvents('P001').filter((e) => e.eventType === 'TASK_CLAIMED').length, 0)
 })
 
+// ─────────────── 注入不能有「零信息量的租金」 ───────────────
+
+test('已完成的任务不再占「你的任务」那一行（做完了就该消失，不是变成徽章）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '干完的活', acceptance: ['证据要有'] })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'review' })
+  store.completeTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 2, evidence: ['ok'] })
+
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: store.getTask('T1'), // 已 completed
+  })
+
+  // 2026-11-15 实测：ps-e2e 完成后每步仍打「你的任务：… completed（revision 3）」+「验收条件：…」
+  assert.doesNotMatch(text, /你的任务：T1/, '已完成任务不能再占「你的任务」')
+  assert.doesNotMatch(text, /验收条件：/, '已完成任务不该再报验收条件')
+  assert.match(text, /你的任务：无（用 project_claim_task 认领一个）/)
+})
+
+test('已取消的任务同样不占「你的任务」', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '取消掉的活' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  store.updateTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 1, status: 'cancelled' })
+
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: store.getTask('T1'),
+  })
+  assert.doesNotMatch(text, /你的任务：T1/)
+})
+
+test('进行中的任务照常显示（别把「过滤已完成」写成了「过滤一切」）', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '正在干', acceptance: ['x'] })
+  const task = store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: task,
+  })
+  assert.match(text, /你的任务：T1 正在干 · claimed（revision 1）/)
+  assert.match(text, /验收条件：x/)
+})
+
+test('缺 sessionId ⇒ 报「缺 sessionId」，不能崩成 SQLite parameter 4', () => {
+  const { store } = setup()
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
+
+  // 2026-11-15 实测：我两次调用漏传 sessionId，线上报
+  // `Provided value cannot be bound to SQLite parameter 4`——第 4 个参数正是 actor_session_id，
+  // 但错误消息既不提 sessionId 也不提哪个工具。报错必须在入口处就说清。
+  for (const bad of [undefined, null, '', '   ']) {
+    assert.throws(
+      () => store.claimTask({ taskId: 'T1', sessionId: bad, expectedRevision: 0 }),
+      (e) => e instanceof StateError && /缺 sessionId/.test(e.message),
+      `claimTask sessionId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+    assert.throws(
+      () => store.updateTask({ taskId: 'T1', sessionId: bad, expectedRevision: 0, status: 'blocked' }),
+      (e) => e instanceof StateError && /缺 sessionId/.test(e.message),
+      `updateTask sessionId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+    assert.throws(
+      () => store.completeTask({ taskId: 'T1', sessionId: bad, expectedRevision: 0, evidence: ['x'] }),
+      (e) => e instanceof StateError && /缺 sessionId/.test(e.message),
+      `completeTask sessionId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+  }
+  assert.equal(store.getTask('T1').status, 'ready', '被拒之后状态不能变')
+})
+
+test('appendEvent 传 undefined 的 actor 不崩（最后一关归一化）', () => {
+  const { store } = setup()
+  // 防御纵深：就算有路径绕过 assertSessionId，落库这一关也不许把 undefined 送进 SQL
+  const ev = store.appendEvent('P001', 'MANUAL_NOTE', { a: 1 }, undefined, undefined)
+  assert.equal(ev.eventType, 'MANUAL_NOTE')
+  assert.equal(ev.actorSessionId, null, 'undefined 必须归一化成 null')
+  assert.equal(ev.taskId, null)
+})
+

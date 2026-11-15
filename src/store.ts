@@ -117,6 +117,25 @@ function assertRevision(value: unknown, entity: string): asserts value is number
   }
 }
 
+/**
+ * 校验 sessionId 必填非空。
+ *
+ * **为什么必须有**：它是事件的责任人（`actor_session_id`）。缺了会导致两件事：
+ * ① 审计上不知道是谁改的；② `undefined` 一路流到 `appendEventInner` 的 INSERT，
+ * 在 SQLite 层崩成 `Provided value cannot be bound to SQLite parameter 4`——
+ * 那句话既不提 sessionId 也不提哪个工具，而第 4 个参数就是 `actor_session_id`。
+ * 2026-11-15 我两次调用漏传 sessionId，看到的就是这条错，查了半小时。
+ */
+function assertSessionId(value: unknown, where: string): asserts value is string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new StateError(
+      `${where} 缺 sessionId（收到 ${JSON.stringify(value)}）。`
+        + '传当前会话 id：它是事件的责任人，缺了审计上记不清是谁改的，'
+        + '而且 undefined 会一路崩到 SQLite 层报「parameter 4 不能绑定」——一句指向不了真因的话。',
+    )
+  }
+}
+
 function parseJsonArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw)
@@ -424,6 +443,7 @@ export class ProjectStore {
     const task = this.getTaskInner(input.taskId)
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
     assertRevision(input.expectedRevision, `任务 ${input.taskId}`)
+    assertSessionId(input.sessionId, `认领任务 ${input.taskId}`)
     if (!task.depsSatisfied) throw new StateError(`任务 ${input.taskId} 的前置依赖未完成，不能认领`)
     if (task.ownerSessionId !== null && task.ownerSessionId !== input.sessionId) {
       throw new StateError(`任务 ${input.taskId} 已被 ${task.ownerSessionId} 认领（租约到 ${task.leaseExpiresAt ?? '无期'}）`)
@@ -462,6 +482,7 @@ export class ProjectStore {
     const task = this.getTaskInner(input.taskId)
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
     assertRevision(input.expectedRevision, `任务 ${input.taskId}`)
+    assertSessionId(input.sessionId, `修改任务 ${input.taskId}`)
     if (task.ownerSessionId !== null && task.ownerSessionId !== input.sessionId) {
       throw new StateError(`任务 ${input.taskId} 属于 ${task.ownerSessionId}，${input.sessionId} 无权修改`)
     }
@@ -508,6 +529,7 @@ export class ProjectStore {
     const task = this.getTaskInner(input.taskId)
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
     assertRevision(input.expectedRevision, `任务 ${input.taskId}`)
+    assertSessionId(input.sessionId, `完成任务 ${input.taskId}`)
     if (input.evidence.length === 0) {
       throw new StateError('完成必须带证据（命令输出 / 文件路径 / 测试结果）——不许自己宣布干完了')
     }
@@ -586,6 +608,13 @@ export class ProjectStore {
     }
   }
 
+  /**
+   * 追加事件。**这里是所有 undefined 的最后一关**：
+   * 三个 nullable 参数一律归一化成 `null` 再进 SQL。
+   * 理由：node:sqlite 只接受 null/number/string/bigint/Uint8Array，`undefined` 会崩，
+   * 而崩点在 SQL 层、错误消息只报「parameter N」——**指向不了调用方漏了哪个参数**。
+   * 归一化放在这一处，任何调用路径都不会再把这个错漏到 SQL 层。
+   */
   private appendEventInner(
     projectId: string,
     eventType: string,
@@ -593,12 +622,14 @@ export class ProjectStore {
     actorSessionId: string | null,
     data: Record<string, unknown>,
   ): void {
+    const safeTaskId = typeof taskId === 'string' && taskId !== '' ? taskId : null
+    const safeActor = typeof actorSessionId === 'string' && actorSessionId !== '' ? actorSessionId : null
     this.db
       .prepare(
         `INSERT INTO project_events (project_id, event_type, task_id, actor_session_id, data, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(projectId, eventType, taskId, actorSessionId, JSON.stringify(data), nowIso())
+      .run(projectId, eventType, safeTaskId, safeActor, JSON.stringify(data ?? {}), nowIso())
   }
 
   /**

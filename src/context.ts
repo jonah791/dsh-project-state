@@ -87,17 +87,28 @@ export function renderProjectContext(input: RenderInput): string {
   // 只有 lead 才显示 root session：worker（尤其拿不到父 session 的子代理）显示它只会误导
   const isLead = link.role === 'lead'
   lines.push(`你是：${roleLabel(link)}${isLead ? `（root session ${link.rootSessionId}）` : ''}`)
-  if (myTask !== null) {
-    lines.push(`你的任务：${myTask.taskId} ${myTask.title} · ${myTask.status}（revision ${myTask.revision}）`)
-    if (myTask.acceptance.length > 0) lines.push(`验收条件：${myTask.acceptance.join(' / ')}`)
-  } else if (link.assignedTaskId !== null) {
+
+  /**
+   * **已完成 / 已取消的任务不再占「你的任务」这一行。**
+   * 2026-11-15 实测：`ps-e2e` 完成后，每步注入仍打两行
+   * 「你的任务：ps-e2e … completed（revision 3）」+「验收条件：…」——
+   * 纯租金零信息量，而且它会让「我还欠着什么」这个判断长期悬着。
+   * 做完了就该消失，而不是变成一个成就徽章。
+   */
+  const activeTask = myTask !== null && myTask.status !== 'completed' && myTask.status !== 'cancelled' ? myTask : null
+
+  if (activeTask !== null) {
+    lines.push(`你的任务：${activeTask.taskId} ${activeTask.title} · ${activeTask.status}（revision ${activeTask.revision}）`)
+    if (activeTask.acceptance.length > 0) lines.push(`验收条件：${activeTask.acceptance.join(' / ')}`)
+  } else if (link.assignedTaskId !== null && myTask === null) {
+    // 有记录但取不到详情（异常态）——如实说，别假装没有
     lines.push(`你的任务：${link.assignedTaskId}（未取到详情——用 project_list_tasks 查）`)
   } else {
     lines.push('你的任务：无（用 project_claim_task 认领一个）')
   }
 
   // ④ 下一步可做什么（最多 5 条，快照里已经截断过）
-  const ready = (s.nextReadyTasks ?? []).filter((t) => t.taskId !== myTask?.taskId)
+  const ready = (s.nextReadyTasks ?? []).filter((t) => t.taskId !== activeTask?.taskId)
   if (ready.length > 0) {
     lines.push(`可开始：${ready.map((t) => `${t.taskId} ${t.title}`).join(' · ')}`)
   }
