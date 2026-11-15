@@ -462,7 +462,7 @@ export function apply(ctx: Context, config: Config): void {
       execute: (async (args: any) => {
         try {
           const split = (s: unknown): string[] =>
-            typeof s === 'string' && s.trim() !== '' ? s.split(/[,，/]/).map((x) => x.trim()).filter((x) => x !== '') : []
+            typeof s === 'string' && s.trim() !== '' ? s.split(/[;；\n]/).map((x) => x.trim()).filter((x) => x !== '') : []
           const t = store.createTask({
             taskId: args.taskId,
             projectId: args.projectId,
@@ -588,7 +588,7 @@ export function apply(ctx: Context, config: Config): void {
         try {
           const ev =
             typeof args.evidence === 'string' && args.evidence.trim() !== ''
-              ? args.evidence.split(/[/;；]/).map((x: string) => x.trim()).filter((x: string) => x !== '')
+              ? args.evidence.split(/[;；\n]/).map((x: string) => x.trim()).filter((x: string) => x !== '')
               : undefined
           const t = store.updateTask({
             taskId: args.taskId,
@@ -621,7 +621,7 @@ export function apply(ctx: Context, config: Config): void {
           const t = store.getTask(args.taskId)
           if (t === null) return { text: `❌ 任务 ${args.taskId} 不存在` }
           const ev = String(args.evidence ?? '')
-            .split(/[/;；]/)
+            .split(/[;；\n]/)
             .map((x) => x.trim())
             .filter((x) => x !== '')
           if (ev.length === 0) return { text: '❌ 没给证据' }
@@ -650,7 +650,7 @@ export function apply(ctx: Context, config: Config): void {
       execute: (async (args: any) => {
         try {
           const ev = String(args.evidence ?? '')
-            .split(/[/;；]/)
+            .split(/[;；\n]/)
             .map((x) => x.trim())
             .filter((x) => x !== '')
           const outcome = store.completeTask({

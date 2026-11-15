@@ -1106,15 +1106,21 @@ export class ProjectStore {
     const acceptance = evaluateAcceptance(task.acceptance, workspace)
     const operations = this.listOperations({ taskId: input.taskId, limit: 200 })
 
-    // 证据探针：只探「看起来像文件路径」的条目（含分隔符）。
-    // 不猜自由文本的含义——「测试 34/34 通过」里也有 `/`，但它不是路径。
+    // 证据探针：只探「看起来像文件路径」的条目。
+    // **裸文件名也算路径**（`kline.csv` 没有分隔符，但它显然是个文件）——最初判据要求
+    // 必须含 `/` 或 `\`，于是最常见的证据写法（裸文件名）反而探不到，对账能力被白白
+    // 砍掉一半，而界面上还显示「非路径条目，未探测」，看起来像是有意为之。
+    // 反向约束同样重要：`测试 34/34 全绿` 含 `/` 且含空格 ⇒ 必须排除，否则会把一句人话
+    // 当路径去 stat，然后在「不存在」这个读数上撒谎。
     const evidenceProbes: EvidenceProbe[] = task.evidence.map((entry) => {
-      const looksLikePath = /[\\/]/.test(entry) && !/\s/.test(entry.trim())
+      const trimmed = entry.trim()
+      const looksLikePath =
+        trimmed !== '' && !/\s/.test(trimmed) && (/[\\/]/.test(trimmed) || /\.[A-Za-z0-9]{1,6}$/.test(trimmed))
       if (!looksLikePath) {
         return { entry, resolvedPath: null, exists: null, note: '非路径条目，未探测' }
       }
       try {
-        const abs = resolveAcceptancePath(entry, workspace)
+        const abs = resolveAcceptancePath(trimmed, workspace)
         const st = statSync(abs, { throwIfNoEntry: false })
         return {
           entry,
