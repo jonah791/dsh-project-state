@@ -142,6 +142,44 @@ project_snapshots(project_id, snapshot_sequence, project_revision, payload, upda
 
 ---
 
+## 5.5 · 对外服务（别的插件怎么接上来）
+
+```ts
+// 提供方（本插件）
+ctx.provide('projectState', { name: 'project-state', resolveProjectByPath(cwd) { ... } })
+```
+
+**接口只有一个方法**（最小耦合）：`resolveProjectByPath(cwd)` → 该项目 + goal + goalSource + counts + readyTasks + blockedTasks；目录不属于任何项目时返回 `null`（**不猜**）。
+
+**消费方**（已接：`dsh-project-orientation` 的 `project_orient(path)`）：
+
+```ts
+ctx.reflect.get('projectState', false) as ProjectLookup | undefined
+```
+
+⚠ **必须用 `ctx.reflect.get(name, false)`**：
+- `ctx.projectState` ⇒ 抛 `cannot get property "projectState" without inject`
+- 写进 `inject` ⇒ 变**硬依赖**，没装本插件时消费方起不来
+- `strict=false` ⇒ 服务缺失返回 `undefined`，不抛 ← 可选服务要的语义
+
+**联动效果**（2026-11-15 实测，两个方向都验过）：
+
+```
+【工程】alice｜入口 AGENTS.md
+【项目】alice 爱丽丝 · 工程生命
+  目标：…  出处：AGENTS.md §1.1「我是谁」
+  进度：1/2 完成 · 1 可开始
+  可开始：ps-lease Phase 4…
+```
+
+- 已登记的项目 ⇒ `project_orient` 打出【项目】块
+- 未登记的目录（如登记前的期货工程）⇒ 只打【工程】块，**不编一个项目出来**
+
+补上的缺口：`<project_context>` 只覆盖**会话 cwd**，而 `project_orient(path)` 能查**任意目录**——
+一个自动，一个按需。
+
+---
+
 ## 6 · 下一步（可执行，按顺序）
 
 1. ~~写测试~~ ✅ 27 条（覆盖六条不变量 + 自动关联 + 注入渲染）
