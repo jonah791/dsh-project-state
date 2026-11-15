@@ -284,6 +284,37 @@ export function evaluateAcceptance(conditions: string[], workspace: string | nul
   })
 }
 
+/**
+ * 按「能不能被机器判定」给验收条件分档——**在写下的那一刻**回答这个问题。
+ *
+ * ## 为什么需要它（2026-11-16 实测出来的洞）
+ *
+ * `unsupported` 是**静默降级**：一条写错语法的判据不会报错，只会在 `reconcileTask` 里
+ * 变成一个问号、在 `completeTask` 里把验证强度降成「部分」。而这两处都发生在
+ * **活已经干完之后**——那时改判据已经晚了，模型也更容易把「部分」读成「差不多通过」。
+ *
+ * 更隐蔽的一种：判据的**实现在代码里、也在构建产物里，但跑着的进程还是旧的**。
+ * 同一个 `unsupported` 会原样出现，看不出是「语法写错」还是「构建没重载」。
+ * 2026-11-16 亲眼见到：`time_span:` 单测全绿、`lib/` 比 `src/` 新，运行时却判
+ * 「声明性条件（无机器可判语法）」——**判据的成本必须在声明时刻暴露，不在交付时刻**。
+ *
+ * 只按 `unsupported` 分档：`ok` / `missing` 取决于文件此刻在不在，和语法无关。
+ * 传 `workspace = null` 即可——相对路径解析失败会走 catch 变成 `missing`（语法本身是合法的），
+ * 正好不会污染这里的判据。
+ */
+export function classifyAcceptance(
+  conditions: string[],
+  workspace: string | null = null,
+): { judgeable: string[]; unjudgeable: AcceptanceResult[] } {
+  const judgeable: string[] = []
+  const unjudgeable: AcceptanceResult[] = []
+  for (const r of evaluateAcceptance(conditions, workspace)) {
+    if (r.state === 'unsupported') unjudgeable.push(r)
+    else judgeable.push(r.condition)
+  }
+  return { judgeable, unjudgeable }
+}
+
 /** 小文件整读（仅用于验收用的 JSON）。 */
 function readFileText(abs: string): string {
   return readFileSync(abs, 'utf8')

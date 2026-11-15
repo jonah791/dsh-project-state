@@ -39,7 +39,7 @@ import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { openStateDb, TASK_STATUSES, type TaskStatus } from './db.ts'
-import { ProjectStore, StateError, StaleRevisionError, type Task, type SessionLink } from './store.ts'
+import { ProjectStore, StateError, StaleRevisionError, classifyAcceptance, type Task, type SessionLink } from './store.ts'
 import { renderProjectContext, type SnapshotView } from './context.ts'
 
 export const name = 'project-state'
@@ -470,7 +470,24 @@ export function apply(ctx: Context, config: Config): void {
             dependencies: split(args.dependencies),
             acceptance: split(args.acceptance),
           })
-          return { text: `✅ ${taskLine(t)}` }
+          // 验收条件能不能被机器判——**在声明时刻就报**，不留到交付时刻才发现。
+          // 理由见 store.ts 的 classifyAcceptance：unsupported 是静默降级，
+          // 它在 reconcile 里只是一个问号、在 completeTask 里只是把强度降成「部分」，
+          // 而那时活已经干完了。写错语法的判据 = 一条没人执行的判据。
+          let accReport = ''
+          if (t.acceptance.length > 0) {
+            const cls = classifyAcceptance(t.acceptance)
+            accReport = `\n机器可判验收 ${cls.judgeable.length}/${t.acceptance.length} 条`
+            if (cls.unjudgeable.length > 0) {
+              accReport +=
+                `\n⚠ ${cls.unjudgeable.length} 条**机器判不了**，只会被当声明：`
+                + cls.unjudgeable.map((u) => `「${u.condition}」`).join(' · ')
+                + '\n  这意味着不会有任何机制替你验它们，完成时的验证强度只会是「部分」。'
+                + '\n  可行写法：file:<path> / min_lines:<path>:<n> / time_span:<path>:<start>:<end> / json_key:<path>:<key>'
+                + '\n  （若你确信语法没错，那多半是**运行中的进程还在用旧构建**——重启后才生效。）'
+            }
+          }
+          return { text: `✅ ${taskLine(t)}${accReport}` }
         } catch (e) {
           return { text: renderError(e) }
         }

@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { openStateDb } from '../lib/db.js'
-import { ProjectStore, StateError, evaluateAcceptance } from '../lib/store.js'
+import { ProjectStore, StateError, evaluateAcceptance, classifyAcceptance } from '../lib/store.js'
 
 const PROJECT = {
   projectId: 'P001',
@@ -279,8 +279,28 @@ test('time_span 的路径含 Windows 盘符冒号也能正确切开（从右往�
   }
 })
 
-test('json_key 命中 ⇒ 通过；缺键 ⇒ 拒绝（manifest 可被机器检）', () => {
-  const ws = tmpWorkspace()
+test('classifyAcceptance：可判 / 不可判 在声明时刻就分得开（unsupported 是静默降级，必须提前报）', () => {
+  // 关键判据不是「文件在不在」——是「这条语法有没有机制能验它」。
+  // 文件不存在也算**可判**（完成那天它会出现）；自由文本与坏语法才算不可判。
+  const cls = classifyAcceptance([
+    'file:whatever.csv',
+    'min_lines:whatever.csv:1000',
+    'time_span:whatever.csv:2011-01-04:2026-11-13',
+    'json_key:whatever.json:rows',
+    '跑通全池回测',
+    'time_span:只有两段',
+    'min_lines:没有数字',
+    '',
+  ])
+  assert.equal(cls.judgeable.length, 4, `可判应 4 条，实际 ${JSON.stringify(cls.judgeable)}`)
+  assert.equal(cls.unjudgeable.length, 4, `不可判应 4 条，实际 ${JSON.stringify(cls.unjudgeable.map((u) => u.condition))}`)
+  // 反面对照：坏语法不许被静默算成可判——否则「声明时刻的警告」就是假的
+  const names = cls.unjudgeable.map((u) => u.condition)
+  assert.ok(names.includes('跑通全池回测'), '自由文本必须被标为不可判')
+  assert.ok(names.includes('time_span:只有两段'), '坏语法的 time_span 必须被标为不可判')
+})
+
+test('json_key 命中 ⇒ 通过；缺键 ⇒ 拒绝（manifest 可被机器检）', () => {  const ws = tmpWorkspace()
   try {
     writeFileSync(path.join(ws, 'manifest.json'), JSON.stringify({ rows: 100, symbol: 'pp2101' }))
     const { store } = setup(ws)
