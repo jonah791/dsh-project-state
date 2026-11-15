@@ -42,8 +42,22 @@ import { DatabaseSync } from 'node:sqlite'
  * （UPDATE_CONTEXT）分成两个独立动作。我的对应是——**阻塞任务只在该复查时出声**；
  * 不到期就静默（否则每步一行不变的「阻塞：…」是纯租金零信息量，还会让
  * 「我还欠着什么」这个判断长期悬着）。
+ *
+ * v4（2026-11-16）：`project_operations` 表 —— **外部操作日志**（创新点一的 X 分量）。
+ *
+ * **为什么加这张表**：v1–v3 的状态只能表达「我做了什么」，表达不了「外部系统回了什么」。
+ * 后果在本工程上是实测过的：2026-11-15 深夜快期 token 失效时接口**静默降级成匿名**、
+ * 不报错，我据此认为「有全量权限」，直到拉 2021 年数据没被 403 才发现。那次能发现纯属
+ * 运气（越界窗口恰好可用作探针）。**外部操作没有回执，就没有任何东西能揭穿这类静默降级。**
+ *
+ * **`receipt` 为什么 `NOT NULL DEFAULT '{}'` 而不是可空**：空对象仍表示「这条操作被记录过、
+ * 但没有回执」，是**可查询的缺席**；NULL 则与「根本没记录过」不可区分。两者在恢复时的
+ * 含义完全不同：前者该去补回执，后者该去查是不是漏记了。
+ *
+ * **`status` 为什么有 `unknown`**：外部调用超时时，"成没成"本身就是未知的。把它硬归成
+ * ok/failed 任何一个都是在**发明事实**——而这正是本系统要治的病。
  */
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 /** 任务状态。`ready` 由依赖计算得出，不允许模型直接设。 */
 export const TASK_STATUSES = [
@@ -155,6 +169,21 @@ export function migrate(db: DatabaseSync): void {
       payload           TEXT NOT NULL,
       updated_at        TEXT NOT NULL
     );
+
+    -- v4：外部操作日志（创新点一的 X 分量）。理由见文件头 v4 段。
+    CREATE TABLE IF NOT EXISTS project_operations (
+      op_id            TEXT PRIMARY KEY,
+      project_id       TEXT NOT NULL REFERENCES projects(project_id),
+      task_id          TEXT,
+      kind             TEXT NOT NULL,
+      target           TEXT NOT NULL,
+      receipt          TEXT NOT NULL DEFAULT '{}',
+      status           TEXT NOT NULL DEFAULT 'unknown',
+      actor_session_id TEXT,
+      created_at       TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ops_project ON project_operations(project_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_ops_task ON project_operations(task_id);
   `)
 
   // ── v2 迁移：projects.workspace（幂等：先查列在不在） ──

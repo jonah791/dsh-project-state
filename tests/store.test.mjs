@@ -230,6 +230,7 @@ test('review + 证据 ⇒ completed，证据被合并保留', () => {
     status: 'review',
     evidence: ['中间证据'],
   })
+  // v4 起 completeTask 返回 { task, verification, ... }，不再是裸 Task
   const done = store.completeTask({
     taskId: 'T1',
     sessionId: 'S100',
@@ -237,8 +238,10 @@ test('review + 证据 ⇒ completed，证据被合并保留', () => {
     evidence: ['收尾证据'],
   })
 
-  assert.equal(done.status, 'completed')
-  assert.deepEqual(done.evidence, ['中间证据', '收尾证据'], '证据是累积的，不是覆盖')
+  assert.equal(done.task.status, 'completed')
+  assert.deepEqual(done.task.evidence, ['中间证据', '收尾证据'], '证据是累积的，不是覆盖')
+  // 这个任务没写 acceptance ⇒ 强度必须是 evidence-only，不许自称 verified
+  assert.equal(done.verification, 'evidence-only')
 })
 
 // ─────────────────── 快照：可从事件重建 ───────────────────

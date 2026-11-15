@@ -14,7 +14,230 @@
  *   `draft/claimed/in_progress/review/blocked/failed/cancelled`。
  */
 import type { DatabaseSync } from 'node:sqlite'
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import path from 'node:path'
 import { MODEL_SETTABLE_STATUSES, type TaskStatus } from './db.ts'
+
+// ─────────────────────── 验收条件判定（v4 · 创新点三） ───────────────────────
+
+/**
+ * 一条验收条件的判定结果。
+ *
+ * `unsupported` 是**必须存在的第三态**：验收条件可以是自然语言（「跑通全池回测」），
+ * 机器判不了。把它硬归成 ok 是撒谎（等于放行），归成 missing 是永远卡死（等于自锁）。
+ * 诚实做法是如实报「这条我没能力判」——由调用方决定要不要接受一个**部分验证**的完成。
+ */
+export interface AcceptanceResult {
+  condition: string
+  state: 'ok' | 'missing' | 'unsupported'
+  detail: string
+}
+
+/** 把验收条件里的路径解析成绝对路径。相对路径以 project.workspace 为根。 */
+function resolveAcceptancePath(p: string, workspace: string | null): string {
+  const raw = p.trim()
+  if (path.isAbsolute(raw)) return raw
+  if (workspace === null || workspace === '') {
+    throw new Error(`相对路径 ${raw} 无法解析：该项目未登记 workspace`)
+  }
+  return path.resolve(workspace, raw)
+}
+
+/**
+ * 数一个文件有多少行，最多数到 `limit` 行就返回（**不整读**：期货 CSV 动辄百万行，
+ * 为一个验收条件把 500 MB 读进内存是不可接受的）。
+ *
+ * 判据：以 `\n` 分隔。**末行是否算一行，取决于最后一个字节是不是换行符**——
+ * `"a\nb\n"` 是 2 行（2 个换行、末字节是 `\n`），`"a\nb"` 也是 2 行（末字节非 `\n` 要补算）。
+ * 这条最初写错成「读完后一律 +1」，导致 3 行文件数成 4 行、`min_lines:10` 的报错文案
+ * 变成「仅 4 行」——**验收器的读数本身不许出错，否则它比不验更糟**（会给出错误的通过/拒绝理由）。
+ */
+function countLinesUpTo(abs: string, limit: number): number {
+  const fd = openSync(abs, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    let lines = 0
+    let offset = 0
+    let lastByte = -1
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, offset)
+      if (n <= 0) break
+      for (let i = 0; i < n; i += 1) if (buf[i] === 0x0a) lines += 1
+      lastByte = buf[n - 1] ?? -1
+      offset += n
+      if (lines >= limit) return lines
+    }
+    if (offset === 0) return 0
+    // 末字节不是换行 ⇒ 还有一行没被换行符终止
+    return lastByte === 0x0a ? lines : lines + 1
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/**
+ * 判定一组验收条件（v4 · 创新点三的核心）。
+ *
+ * ## 支持的机器可判语法
+ *
+ * | 语法 | 含义 |
+ * |---|---|
+ * | `file:<path>` | 文件存在且非空 |
+ * | `min_lines:<path>:<n>` | 文件至少有 n 行 |
+ * | `json_key:<path>:<key>` | 文件是 JSON 对象且含该顶层键 |
+ *
+ * 其余一律 `unsupported`（声明性条件）。
+ *
+ * ## 为什么不是「更多语法」
+ *
+ * 曾考虑支持 `exit0:<command>`（重跑命令看退出码）。**否决**：`completeTask` 跑在 SQL
+ * 事务里，在那里执行任意命令有两个问题——① 命令可能失败重试、把事务拖长甚至阻塞；
+ * ② 它把「验收」变成了任意代码执行入口，而验收条件的来源是模型写的字符串。
+ * 外部命令验证该由调用方在**事务之外**跑完，再把结果作为证据提交。
+ */
+export function evaluateAcceptance(conditions: string[], workspace: string | null): AcceptanceResult[] {
+  return conditions.map((raw) => {
+    const cond = raw.trim()
+    try {
+      if (cond === '') return { condition: raw, state: 'unsupported', detail: '空条件，跳过' }
+
+      if (cond.startsWith('file:')) {
+        const abs = resolveAcceptancePath(cond.slice('file:'.length), workspace)
+        const st = statSync(abs, { throwIfNoEntry: false })
+        if (st === undefined) return { condition: cond, state: 'missing', detail: `文件不存在：${abs}` }
+        if (!st.isFile()) return { condition: cond, state: 'missing', detail: `不是常规文件：${abs}` }
+        if (st.size === 0) return { condition: cond, state: 'missing', detail: `文件为 0 字节：${abs}` }
+        return { condition: cond, state: 'ok', detail: `${abs}（${st.size} 字节）` }
+      }
+
+      if (cond.startsWith('min_lines:')) {
+        // 从右往左切：路径里含 Windows 盘符冒号（C:\...），只能靠最后一个冒号定位 n
+        const rest = cond.slice('min_lines:'.length)
+        const cut = rest.lastIndexOf(':')
+        if (cut <= 0) return { condition: cond, state: 'unsupported', detail: '语法应为 min_lines:<path>:<n>' }
+        const n = Number(rest.slice(cut + 1))
+        if (!Number.isInteger(n) || n <= 0) {
+          return { condition: cond, state: 'unsupported', detail: `行数下限不是正整数：${rest.slice(cut + 1)}` }
+        }
+        const abs = resolveAcceptancePath(rest.slice(0, cut), workspace)
+        const st = statSync(abs, { throwIfNoEntry: false })
+        if (st === undefined) return { condition: cond, state: 'missing', detail: `文件不存在：${abs}` }
+        if (!st.isFile()) return { condition: cond, state: 'missing', detail: `不是常规文件：${abs}` }
+        const lines = countLinesUpTo(abs, n)
+        if (lines < n) return { condition: cond, state: 'missing', detail: `仅 ${lines} 行（要求 ${n}）：${abs}` }
+        return { condition: cond, state: 'ok', detail: `${abs} 至少 ${lines} 行` }
+      }
+
+      if (cond.startsWith('json_key:')) {
+        const rest = cond.slice('json_key:'.length)
+        const cut = rest.lastIndexOf(':')
+        if (cut <= 0) return { condition: cond, state: 'unsupported', detail: '语法应为 json_key:<path>:<key>' }
+        const key = rest.slice(cut + 1)
+        const abs = resolveAcceptancePath(rest.slice(0, cut), workspace)
+        const st = statSync(abs, { throwIfNoEntry: false })
+        if (st === undefined) return { condition: cond, state: 'missing', detail: `文件不存在：${abs}` }
+        if (!st.isFile()) return { condition: cond, state: 'missing', detail: `不是常规文件：${abs}` }
+        // 只解析小文件：验收用的 JSON（manifest / 状态快照）本身应该很小
+        if (st.size > 8 * 1024 * 1024) {
+          return { condition: cond, state: 'unsupported', detail: `文件 ${st.size} 字节过大，不做 JSON 解析` }
+        }
+        const obj = JSON.parse(readFileText(abs)) as unknown
+        if (obj === null || typeof obj !== 'object' || !(key in (obj as Record<string, unknown>))) {
+          return { condition: cond, state: 'missing', detail: `JSON 缺少顶层键 ${key}：${abs}` }
+        }
+        return { condition: cond, state: 'ok', detail: `${abs} 含键 ${key}` }
+      }
+
+      return { condition: cond, state: 'unsupported', detail: '声明性条件（无机器可判语法）' }
+    } catch (err) {
+      // 判定本身出错（路径非法 / JSON 坏 / 权限）——**fail-closed**：算不通过，并说明原因。
+      // 不许当成 ok 放行，也不许静默跳过（跳过会让「完成」在没有验收的情况下通过）。
+      return { condition: cond, state: 'missing', detail: `判定失败：${(err as Error).message}` }
+    }
+  })
+}
+
+/** 小文件整读（仅用于验收用的 JSON）。 */
+function readFileText(abs: string): string {
+  return readFileSync(abs, 'utf8')
+}
+
+/** 外部操作日志的一条记录（v4 · 创新点一的 X 分量）。 */
+export interface Operation {
+  opId: string
+  projectId: string
+  taskId: string | null
+  /** fetch / run / write / delete / call —— 自由词表，不加枚举（外部系统种类无法穷举） */
+  kind: string
+  /** 外部对象标识：URL / 绝对路径 / 服务名 / 集群节点 */
+  target: string
+  /** 回执：外部系统返回的可核验结果（状态码 / 行数 / 字节数 / 返回体摘要）。空对象 = 无回执。 */
+  receipt: Record<string, unknown>
+  /** ok / failed / unknown —— `unknown` 是超时等「不知道成没成」的情形，不许硬归类 */
+  status: string
+  actorSessionId: string | null
+  createdAt: string
+}
+
+/**
+ * 完成判定强度。**三档不是修饰，是三种不同的证据处境**：
+ *
+ * | 档 | 含义 | 调用方该做什么 |
+ * |---|---|---|
+ * | `verified` | 全部验收条件机器判定通过 | 可以据此向下游承诺 |
+ * | `partial` | 部分条件通过，另有声明性条件机器判不了 | **不许声称已验证**；需人工或外部核实 |
+ * | `evidence-only` | 任务没写验收条件，只确认了「证据非空」 | 等同于「未验收」——这是 v1–v3 的行为 |
+ *
+ * 引入它的理由：把「验过」和「没验过」压成同一个 `completed` 状态，正是 F3 的成因。
+ * 状态必须单调，所以强度只能作为**伴随信息**返回，而不是第四种状态。
+ */
+export type VerificationStrength = 'verified' | 'partial' | 'evidence-only'
+
+/** `completeTask` 的返回值：任务本体 + 这次完成的验证强度与未决条件。 */
+export interface CompletionOutcome {
+  task: Task
+  verification: VerificationStrength
+  /** 机器可判但未通过的条件（verification === 'verified' 时必为空；非空时调用方收到了异常，正常不会走到这里） */
+  failed: AcceptanceResult[]
+  /** 无法机器判定的声明性条件 */
+  declarative: AcceptanceResult[]
+}
+
+/** 一条被回收的过期租约。 */
+export interface ReclaimedLease {
+  taskId: string
+  title: string
+  previousStatus: TaskStatus
+  /** 按依赖重新推导出的状态（不回到认领前的状态——能算的不该存） */
+  nextStatus: TaskStatus
+  /** 消失的那个认领者（回收后该值已清空，这里保留是为了追责与复盘） */
+  ownerSessionId: string | null
+  leaseExpiredAt: string | null
+  /** 过期了多久才被发现（毫秒）。**这是「静默死锁持续了多长时间」的读数。** */
+  overdueMs: number | null
+}
+
+/** 证据探针：证据条目在外部事实上是否还成立。 */
+export interface EvidenceProbe {
+  entry: string
+  /** 解析出的绝对路径（非路径条目为 null） */
+  resolvedPath: string | null
+  /** 存在与否；`null` = 未探测（不是「不存在」——两者必须可区分） */
+  exists: boolean | null
+  note: string
+}
+
+/** 对账报告。**只报告，不改状态**——改状态需要判断，判断归主体。 */
+export interface ReconcileReport {
+  taskId: string
+  status: TaskStatus
+  acceptance: AcceptanceResult[]
+  evidenceProbes: EvidenceProbe[]
+  operations: Operation[]
+  /** 不一致项。空数组 = 状态与外部事实一致。 */
+  drift: string[]
+}
+
 
 /** 并发冲突：调用方拿到的 revision 不是库里最新的。 */
 export class StaleRevisionError extends Error {
@@ -53,6 +276,20 @@ export interface Project {
 function normPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 }
+
+/**
+ * 认领租约时长（毫秒）。默认 30 分钟。
+ *
+ * **为什么需要租约而不是「认领即永久」**：认领者会消失——会话被杀、进程崩溃、agent 被停。
+ * 没有租约，任务就永久停在 `claimed`，别人认领只会得到「已被 X 认领（租约到 无期）」，
+ * 而 X 早就不在了。这是**静默死锁**：没有任何东西在跑，也没有任何东西报错。
+ *
+ * **到期不等于自动重派**：`reclaimExpiredLeases` 只把任务解回 `ready`/`draft` 并留事件，
+ * 不替任何人做「派给谁」这个判断。
+ *
+ * 长任务靠 `updateTask` 报进度续租（见 `updateTask` 里的 `touchLease`）。
+ */
+export const DEFAULT_LEASE_MS = 30 * 60 * 1000
 
 export interface Task {
   taskId: string
@@ -155,6 +392,23 @@ function parseJsonArray(raw: string): string[] {
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
   } catch {
     return []
+  }
+}
+
+/**
+ * 解析回执对象。**坏 JSON 不抛错、不静默吞成 `{}`**：返回一个带 `_raw` 的对象，
+ * 让「回执坏了」这件事本身可见——静默变成空对象会与「本来就没回执」混淆，
+ * 而那正是本系统要治的病（可查询的缺席 vs 不知道）。
+ */
+function parseJsonObject(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+    return { _raw: raw, _note: '回执不是对象' }
+  } catch {
+    return { _raw: raw, _note: '回执 JSON 解析失败' }
   }
 }
 
@@ -466,16 +720,21 @@ export class ProjectStore {
       throw new StateError(`任务 ${input.taskId} 已被 ${task.ownerSessionId} 认领（租约到 ${task.leaseExpiresAt ?? '无期'}）`)
     }
     const ts = nowIso()
+    // 认领即签租约。**2026-11-16 之前这里没有这一行**，于是 `lease_expires_at` 是一列
+    // 从来没有值的死列——报错文案「已被 X 认领（租约到 无期）」永远显示「无期」，
+    // 而「认领者消失后任务永久卡死」也无从回收。同一件事的两半，缺一不可。
+    const expiresAt = new Date(Date.now() + DEFAULT_LEASE_MS).toISOString()
     return tx(this.db, () => {
       const res = this.db
         .prepare(
           `UPDATE project_tasks
-           SET status = 'claimed', owner_session_id = ?, revision = revision + 1, updated_at = ?
+           SET status = 'claimed', owner_session_id = ?, lease_expires_at = ?,
+               revision = revision + 1, updated_at = ?
            WHERE task_id = ? AND revision = ?`,
         )
-        .run(input.sessionId, ts, input.taskId, input.expectedRevision)
+        .run(input.sessionId, expiresAt, ts, input.taskId, input.expectedRevision)
       if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
-      this.appendEventInner(task.projectId, 'TASK_CLAIMED', input.taskId, input.sessionId, {})
+      this.appendEventInner(task.projectId, 'TASK_CLAIMED', input.taskId, input.sessionId, { leaseExpiresAt: expiresAt })
       this.db
         .prepare('UPDATE project_sessions SET assigned_task_id = ? WHERE session_id = ?')
         .run(input.taskId, input.sessionId)
@@ -531,6 +790,12 @@ export class ProjectStore {
       throw new StateError(`任务 ${input.taskId} 将要变成 ${input.status}，不是 blocked，不能带阻塞三件套`)
     }
     const ts = nowIso()
+    // 续租 / 清租（v4）。判据是「这个状态还需不需要占着任务」：
+    //   in_progress / claimed ⇒ 正在干，续租（否则跑超 30 分钟的长任务会被自己的租约回收掉）
+    //   review / blocked / failed / cancelled ⇒ 已经交出去或停下来了，不该再占租约
+    // `null` 与「未来某个时刻」必须可区分：前者是「不占」，后者是「占着但快到期」。
+    const wantedLease = input.status === 'in_progress' || input.status === 'claimed'
+    const lease = wantedLease ? new Date(Date.now() + DEFAULT_LEASE_MS).toISOString() : null
     return tx(this.db, () => {
       // 三列只在 blocked 时有值；转为其他状态时**清空**。
       // 「当前为什么卡着」只有一个来源（本表），历史归事件日志（`TASK_BLOCKED` 事件的 data）——
@@ -538,7 +803,7 @@ export class ProjectStore {
       const res = this.db
         .prepare(
           `UPDATE project_tasks SET status = ?, revision = revision + 1, updated_at = ?,
-             blocked_reason = ?, next_action = ?, review_at = ?
+             blocked_reason = ?, next_action = ?, review_at = ?, lease_expires_at = ?
            WHERE task_id = ? AND revision = ?`,
         )
         .run(
@@ -547,6 +812,7 @@ export class ProjectStore {
           blocked?.reason ?? null,
           blocked?.nextAction ?? null,
           blocked?.reviewAt ?? null,
+          lease,
           input.taskId,
           input.expectedRevision,
         )
@@ -571,13 +837,27 @@ export class ProjectStore {
 
   /**
    * 申请完成。**这是唯一能把任务置为 completed 的入口**，且要求：
-   * ① 当前状态是 `review`（先自证，再申请）；② 至少一条证据。
+   * ① 当前状态是 `review`（先自证，再申请）；② 至少一条证据；③ **v4：验收条件必须通过**。
    *
-   * ⚠ 这里的「验收」是**结构验收**（状态机 + 证据非空），不是内容验收。
-   * 内容验收要外部验证器（测试跑没跑过），本版不做——但接口留在这里，
-   * 免得将来又要改一次状态机。
+   * ## v4 的改动（创新点三）
+   *
+   * v1–v3 这里是**结构验收**：只验「状态机合法 + 证据非空」。作者当时在注释里写下了
+   * 「内容验收要外部验证器，本版不做——但接口留在这里」，于是 `acceptance` 列一直是
+   * **只存不判**：写进去、注入时渲染出来、让人看见，却从不参与完成判定。
+   *
+   * 后果是这条链路可以被一句话走完：`evidence: ["done"]` ⇒ 完成。**证据非空与证据有效
+   * 之间隔着一整个验收器**，而这个缺口恰好是本系统要治的病（F3 完成自宣）。
+   *
+   * v4 起：`acceptance` 里凡是机器可判的条件（`file:` / `min_lines:` / `json_key:`）**必须
+   * 全部通过**才允许完成；判不了的条件如实计入 `declarative`，由返回的 `verification`
+   * 强度告知调用方——**不许假装自己验过了**。
    */
-  completeTask(input: { taskId: string; sessionId: string; expectedRevision: number; evidence: string[] }): Task {
+  completeTask(input: {
+    taskId: string
+    sessionId: string
+    expectedRevision: number
+    evidence: string[]
+  }): CompletionOutcome {
     const task = this.getTaskInner(input.taskId)
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
     assertRevision(input.expectedRevision, `任务 ${input.taskId}`)
@@ -588,8 +868,23 @@ export class ProjectStore {
     if (task.status !== 'review') {
       throw new StateError(`任务 ${input.taskId} 当前 ${task.status}，不能直接完成——先报到 review（自证），再申请完成`)
     }
+
+    // v4：真判验收条件。未通过的**拒绝完成**（fail-closed），不是警告。
+    const project = this.getProject(task.projectId)
+    const results = evaluateAcceptance(task.acceptance, project?.workspace ?? null)
+    const failed = results.filter((r) => r.state === 'missing')
+    const declarative = results.filter((r) => r.state === 'unsupported')
+    if (failed.length > 0) {
+      throw new StateError(
+        `任务的 ${failed.length} 条验收条件未通过，不能置为 completed：` +
+          failed.map((f) => `「${f.condition}」→ ${f.detail}`).join('；'),
+      )
+    }
+    const verification: VerificationStrength =
+      results.length === 0 ? 'evidence-only' : declarative.length > 0 ? 'partial' : 'verified'
+
     const ts = nowIso()
-    return tx(this.db, () => {
+    const committed = tx(this.db, () => {
       const merged = [...new Set([...task.evidence, ...input.evidence])]
       const res = this.db
         .prepare(
@@ -599,12 +894,278 @@ export class ProjectStore {
         )
         .run(JSON.stringify(merged), ts, input.taskId, input.expectedRevision)
       if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
-      this.appendEventInner(task.projectId, 'TASK_COMPLETED', input.taskId, input.sessionId, { evidence: input.evidence })
+      this.appendEventInner(task.projectId, 'TASK_COMPLETED', input.taskId, input.sessionId, {
+        evidence: input.evidence,
+        // 完成判定必须可回溯：验了几条、哪几条没机器判、强度是什么
+        verification,
+        acceptanceChecked: results.map((r) => ({ condition: r.condition, state: r.state, detail: r.detail })),
+      })
       // 依赖驱动：完成一个任务后，把它解锁的 draft 任务推到 ready
       this.unlockDependentsInner(task.projectId)
       this.refreshSnapshotInner(task.projectId)
       return this.getTaskInner(input.taskId)!
     })
+    return { task: committed, verification, failed, declarative }
+  }
+
+  // ─────────────────────── 外部操作日志（v4 · 创新点一） ───────────────────────
+
+  /**
+   * 记一条外部操作（fetch / run / write / delete / call）。
+   *
+   * **`receipt` 必填字段但允许空对象**：空对象表示「记了这条操作，但外部没给回执」——
+   * 这是**可查询的缺席**，与「压根没记录」在恢复时含义完全不同（前者该补回执，
+   * 后者该查是不是漏记）。**不许省略**：省略就退回到「只有自述、没有事实」的老路。
+   *
+   * **`status` 允许 `unknown`**：超时时「成没成」本身未知，硬归 ok/failed 是发明事实。
+   */
+  recordOperation(input: {
+    projectId: string
+    taskId?: string
+    kind: string
+    target: string
+    receipt?: Record<string, unknown>
+    status?: string
+    actorSessionId?: string
+  }): Operation {
+    // 给了就必须合法（空串会让 `undefined` 一路崩到 SQLite 报「parameter N」）；
+    // 没给则记 null——外部操作可以是系统触发的，没有会话责任人。
+    if (input.actorSessionId !== undefined) assertSessionId(input.actorSessionId, '记录外部操作')
+    const opId = `op_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+    const ts = nowIso()
+    const status = input.status ?? 'unknown'
+    return tx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO project_operations
+           (op_id, project_id, task_id, kind, target, receipt, status, actor_session_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          opId,
+          input.projectId,
+          input.taskId ?? null,
+          input.kind,
+          input.target,
+          JSON.stringify(input.receipt ?? {}),
+          status,
+          input.actorSessionId ?? null,
+          ts,
+        )
+      this.appendEventInner(input.projectId, 'OPERATION_RECORDED', input.taskId ?? null, input.actorSessionId ?? null, {
+        opId,
+        kind: input.kind,
+        target: input.target,
+        status,
+        // 事件里也留一份回执：操作日志表是投影，事件才是历史事实
+        receipt: input.receipt ?? {},
+      })
+      this.refreshSnapshotInner(input.projectId)
+      const row = this.db.prepare('SELECT * FROM project_operations WHERE op_id = ?').get(opId) as any
+      return this.toOperation(row)
+    })
+  }
+
+  /** 查外部操作记录。按项目或任务过滤，最近优先。 */
+  listOperations(input: { projectId?: string; taskId?: string; limit?: number } = {}): Operation[] {
+    const limit = Math.min(Math.max(input.limit ?? 50, 1), 500)
+    if (input.taskId !== undefined) {
+      const rows = this.db
+        .prepare('SELECT * FROM project_operations WHERE task_id = ? ORDER BY created_at DESC, op_id DESC LIMIT ?')
+        .all(input.taskId, limit) as any[]
+      return rows.map((r) => this.toOperation(r))
+    }
+    if (input.projectId !== undefined) {
+      const rows = this.db
+        .prepare('SELECT * FROM project_operations WHERE project_id = ? ORDER BY created_at DESC, op_id DESC LIMIT ?')
+        .all(input.projectId, limit) as any[]
+      return rows.map((r) => this.toOperation(r))
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM project_operations ORDER BY created_at DESC, op_id DESC LIMIT ?')
+      .all(limit) as any[]
+    return rows.map((r) => this.toOperation(r))
+  }
+
+  private toOperation(r: any): Operation {
+    return {
+      opId: r.op_id,
+      projectId: r.project_id,
+      taskId: r.task_id ?? null,
+      kind: r.kind,
+      target: r.target,
+      receipt: parseJsonObject(r.receipt),
+      status: r.status,
+      actorSessionId: r.actor_session_id ?? null,
+      createdAt: r.created_at,
+    }
+  }
+
+  // ─────────────────────── 恢复：租约回收（v4 · 创新点二） ───────────────────────
+
+  /**
+   * 回收过期租约。
+   *
+   * ## 为什么必须有
+   *
+   * v1–v3 里 `lease_expires_at` **只写不读**：`claimTask` 写入它、`getTask` 读回它、
+   * `claimTask` 在报错文案里提到它（「租约到 X」），但**没有任何东西在租约过期后做任何事**。
+   * 后果是一旦认领者消失（会话被杀 / 进程崩溃 / agent 被停），任务就永久停在 `claimed`：
+   * 别人认领会报「已被 X 认领（租约到 昨天）」，而 X 已经不在了。**这是静默死锁。**
+   *
+   * ## 回收后回到哪个状态
+   *
+   * 不回到 `claimed` 之前的手动状态，而是**按依赖重新推导**：
+   * 依赖满足 ⇒ `ready`；依赖不满足 ⇒ `draft`。理由与「`ready` 是推导值」同一条——
+   * 凡是能算的，不该存。
+   *
+   * ## 不做的事
+   *
+   * **不自动重新分配**（不把任务派给某个仍然活着的 agent）。派活是判断，判断归主体；
+   * 这里只负责**把死锁解开并如实报告**，让下一个来的人看得见「这里曾经卡过、卡了多久」。
+   */
+  reclaimExpiredLeases(input: { projectId?: string; now?: string } = {}): { reclaimed: ReclaimedLease[] } {
+    const now = input.now ?? nowIso()
+    const rows =
+      input.projectId === undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM project_tasks
+               WHERE lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                 AND status IN ('claimed', 'in_progress')`,
+            )
+            .all(now) as any[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM project_tasks
+               WHERE project_id = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                 AND status IN ('claimed', 'in_progress')`,
+            )
+            .all(input.projectId, now) as any[])
+
+    const reclaimed: ReclaimedLease[] = []
+    for (const r of rows) {
+      const task = this.toTask(r)
+      const deps = task.dependencies
+      const nextStatus: TaskStatus = this.depsSatisfiedInner(deps) ? 'ready' : 'draft'
+      reclaimed.push({
+        taskId: task.taskId,
+        title: task.title,
+        previousStatus: task.status,
+        nextStatus,
+        ownerSessionId: task.ownerSessionId,
+        leaseExpiredAt: task.leaseExpiresAt,
+        overdueMs: task.leaseExpiresAt === null ? null : Date.parse(now) - Date.parse(task.leaseExpiresAt),
+      })
+      tx(this.db, () => {
+        this.db
+          .prepare(
+            `UPDATE project_tasks
+             SET status = ?, owner_session_id = NULL, lease_expires_at = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE task_id = ? AND revision = ?`,
+          )
+          .run(nextStatus, now, task.taskId, task.revision)
+        this.appendEventInner(task.projectId, 'TASK_LEASE_RECLAIMED', task.taskId, null, {
+          previousStatus: task.status,
+          nextStatus,
+          ownerSessionId: task.ownerSessionId,
+          leaseExpiredAt: task.leaseExpiresAt,
+          reclaimedAt: now,
+        })
+        this.refreshSnapshotInner(task.projectId)
+      })
+    }
+    return { reclaimed }
+  }
+
+  // ─────────────────────── 恢复：对账（v4 · 创新点二） ───────────────────────
+
+  /**
+   * 对一个任务做**外部事实对账**：状态说的和外面实际有的，对不对得上。
+   *
+   * ## 它为什么不改状态
+   *
+   * 对账只**报告**不一致，不自动修复。理由是「禁止任何自动决策机制」：改状态需要判断
+   * （是证据过期了？还是任务真没做完？还是路径搬了家？），判断归主体。工具只负责让
+   * **不一致变得可见**——在 v1–v3 里它根本不可见，这是 F1/F2 的共同根因。
+   *
+   * ## 三类漂移
+   *
+   * | 形状 | 含义 |
+   * |---|---|
+   * | `completed 但验收不成立` | 状态在撒谎（可能是产物被删/被改/路径腐化） |
+   * | `证据路径不存在` | 证据是自述而非事实 |
+   * | `有 failed 的外部操作` | 外部副作用失败了，但任务状态没反映 |
+   */
+  reconcileTask(input: { taskId: string }): ReconcileReport {
+    const task = this.getTaskInner(input.taskId)
+    if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
+    const project = this.getProject(task.projectId)
+    const workspace = project?.workspace ?? null
+    const acceptance = evaluateAcceptance(task.acceptance, workspace)
+    const operations = this.listOperations({ taskId: input.taskId, limit: 200 })
+
+    // 证据探针：只探「看起来像文件路径」的条目（含分隔符）。
+    // 不猜自由文本的含义——「测试 34/34 通过」里也有 `/`，但它不是路径。
+    const evidenceProbes: EvidenceProbe[] = task.evidence.map((entry) => {
+      const looksLikePath = /[\\/]/.test(entry) && !/\s/.test(entry.trim())
+      if (!looksLikePath) {
+        return { entry, resolvedPath: null, exists: null, note: '非路径条目，未探测' }
+      }
+      try {
+        const abs = resolveAcceptancePath(entry, workspace)
+        const st = statSync(abs, { throwIfNoEntry: false })
+        return {
+          entry,
+          resolvedPath: abs,
+          exists: st !== undefined && st.isFile() && st.size > 0,
+          note: st === undefined ? '不存在' : st.size === 0 ? '0 字节' : `${st.size} 字节`,
+        }
+      } catch (err) {
+        return { entry, resolvedPath: null, exists: null, note: `无法解析：${(err as Error).message}` }
+      }
+    })
+
+    const drift: string[] = []
+    const failedAcceptance = acceptance.filter((a) => a.state === 'missing')
+    if (task.status === 'completed' && failedAcceptance.length > 0) {
+      drift.push(
+        `状态是 completed，但 ${failedAcceptance.length} 条验收条件现在不成立：` +
+          failedAcceptance.map((a) => `「${a.condition}」→ ${a.detail}`).join('；'),
+      )
+    }
+    const brokenEvidence = evidenceProbes.filter((p) => p.exists === false)
+    if (brokenEvidence.length > 0) {
+      drift.push(`${brokenEvidence.length} 条证据指向的路径不存在或为空：${brokenEvidence.map((p) => p.entry).join(' / ')}`)
+    }
+    const failedOps = operations.filter((o) => o.status === 'failed')
+    if (failedOps.length > 0 && (task.status === 'completed' || task.status === 'review')) {
+      drift.push(
+        `任务状态 ${task.status}，但有 ${failedOps.length} 条外部操作失败：` +
+          failedOps.map((o) => `${o.kind}:${o.target}`).join(' / '),
+      )
+    }
+    const unknownOps = operations.filter((o) => o.status === 'unknown')
+    if (unknownOps.length > 0) {
+      drift.push(`${unknownOps.length} 条外部操作状态未知（超时/未回执）——成没成需要核实，不许当成成功`)
+    }
+    // 反向提示（不是漂移）：条件全成立但还没申请完成
+    if (task.status !== 'completed' && task.acceptance.length > 0 && failedAcceptance.length === 0) {
+      const allMachineCheckable = acceptance.every((a) => a.state === 'ok')
+      if (allMachineCheckable) {
+        drift.push(`（提示，非漂移）验收条件已全部满足，该任务可以申请完成`)
+      }
+    }
+
+    return {
+      taskId: task.taskId,
+      status: task.status,
+      acceptance,
+      evidenceProbes,
+      operations,
+      drift,
+    }
   }
 
   /** 依赖驱动状态推进：draft 且依赖已满足 ⇒ ready。返回被推进的 taskId。 */

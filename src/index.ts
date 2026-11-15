@@ -653,16 +653,25 @@ export function apply(ctx: Context, config: Config): void {
             .split(/[/;；]/)
             .map((x) => x.trim())
             .filter((x) => x !== '')
-          const t = store.completeTask({
+          const outcome = store.completeTask({
             taskId: args.taskId,
             sessionId: args.sessionId,
             expectedRevision: Number(args.revision),
             evidence: ev,
           })
+          const t = outcome.task
           // 完成会解锁依赖它的任务，把结果一并告诉模型
           const after = store.listTasks(t.projectId).filter((x) => x.ready)
           const unlocked = after.length > 0 ? `\n现在可开始：${after.map((x) => `${x.taskId} ${x.title}`).join(' · ')}` : ''
-          return { text: `✅ 完成 ${taskLine(t)}${unlocked}` }
+          // 验证强度必须回报：模型有权知道这次「完成」到底验到了什么程度，
+          // 否则它会以为一切都验过了——那正是 v1–v3 的病根（只验证据非空）。
+          const verif =
+            outcome.verification === 'verified'
+              ? `\n验证强度：已验（${t.acceptance.length} 条验收条件机器判定全部通过）`
+              : outcome.verification === 'partial'
+                ? `\n⚠ 验证强度：部分（${outcome.declarative.length} 条条件机器判不了，未核实：${outcome.declarative.map((d) => `「${d.condition}」`).join(' / ')}）——不许对外声称已验收`
+                : `\n⚠ 验证强度：仅证据（该任务没写验收条件，这次完成**只确认了证据非空**，等同于未验收）`
+          return { text: `✅ 完成 ${taskLine(t)}${verif}${unlocked}` }
         } catch (e) {
           return { text: renderError(e) }
         }
@@ -734,6 +743,171 @@ export function apply(ctx: Context, config: Config): void {
           store.rebuildSnapshot(t.projectId)
           const after = store.getTask(args.taskId)!
           return { text: `✅ 已释放 ${taskLine(after)}` }
+        } catch (e) {
+          return { text: renderError(e) }
+        }
+      }) as never,
+    }) as ToolDefinition,
+  )
+
+  // ─────────────────────── v4：外部操作日志 / 恢复 / 对账 ───────────────────────
+
+  tools.push(
+    defineTool({
+      name: 'project_record_operation',
+      description:
+        '记一条外部操作及其回执。凡产生外部副作用的动作（拉数据 / 跑命令 / 写远端 / 调接口 / 删文件）都要记：'
+        + '**没有回执，就没有任何东西能揭穿静默失败**。特别是「接口不报错但静默降级」「超时不知道成没成」这类。',
+      parameters: {
+        projectId: { type: 'string', description: '项目 id（给了 taskId 可省，会从任务推出）' },
+        taskId: { type: 'string', description: '关联任务 id（可空）' },
+        kind: { type: 'string', description: '类型：fetch / run / write / delete / call' },
+        target: { type: 'string', description: '外部对象：URL / 绝对路径 / 服务名 / 节点' },
+        receipt: { type: 'string', description: '回执（JSON 字符串）：状态码 / 行数 / 字节数 / 返回摘要。没回执就别编，留空' },
+        status: { type: 'string', description: 'ok / failed / unknown（超时成没成不知道就填 unknown，别硬猜）' },
+        sessionId: { type: 'string', description: '你的 session id' },
+      },
+      output: textOut(),
+      execute: (async (args: any) => {
+        try {
+          let projectId: string | undefined = args.projectId
+          if (projectId === undefined && args.taskId !== undefined) {
+            projectId = store.getTask(args.taskId)?.projectId
+          }
+          if (typeof projectId !== 'string' || projectId === '') {
+            return { text: '❌ 需要 projectId（或给一个存在的 taskId 让我推出来）' }
+          }
+          let receipt: Record<string, unknown> = {}
+          if (typeof args.receipt === 'string' && args.receipt.trim() !== '') {
+            try {
+              const parsed = JSON.parse(args.receipt)
+              if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                receipt = parsed as Record<string, unknown>
+              } else {
+                receipt = { value: parsed }
+              }
+            } catch (e) {
+              // 回执本身坏掉也是信息——记下来，别丢
+              receipt = { _parseError: (e as Error).message, _raw: args.receipt }
+            }
+          }
+          const op = store.recordOperation({
+            projectId,
+            taskId: args.taskId,
+            kind: args.kind,
+            target: args.target,
+            receipt,
+            status: args.status,
+            actorSessionId: args.sessionId,
+          })
+          return {
+            text: `✅ 已记外部操作 ${op.opId}\n类型：${op.kind}｜目标：${op.target}｜状态：${op.status}`
+              + `\n回执：${Object.keys(op.receipt).length === 0 ? '（空——记了操作但外部没给回执，这是**可查询的缺席**）' : JSON.stringify(op.receipt)}`,
+          }
+        } catch (e) {
+          return { text: renderError(e) }
+        }
+      }) as never,
+    }) as ToolDefinition,
+  )
+
+  tools.push(
+    defineTool({
+      name: 'project_list_operations',
+      description: '查外部操作记录（最近优先）。恢复时用它回答「这个任务到底对外部世界做过什么、结果如何」。',
+      parameters: {
+        taskId: { type: 'string', description: '按任务过滤' },
+        projectId: { type: 'string', description: '按项目过滤' },
+        limit: { type: 'number', description: '条数，默认 50' },
+      },
+      output: textOut(),
+      execute: (async (args: any) => {
+        try {
+          const ops = store.listOperations({
+            taskId: args.taskId,
+            projectId: args.projectId,
+            limit: args.limit === undefined ? undefined : Number(args.limit),
+          })
+          if (ops.length === 0) return { text: '（无外部操作记录）' }
+          const lines = ops.map(
+            (o) =>
+              `· ${o.opId} ${o.kind} ${o.target} → ${o.status}`
+              + `${Object.keys(o.receipt).length > 0 ? ` 回执=${JSON.stringify(o.receipt).slice(0, 120)}` : ' 回执=空'}`
+              + ` （${o.createdAt}）`,
+          )
+          return { text: `外部操作 ${ops.length} 条：\n${lines.join('\n')}` }
+        } catch (e) {
+          return { text: renderError(e) }
+        }
+      }) as never,
+    }) as ToolDefinition,
+  )
+
+  tools.push(
+    defineTool({
+      name: 'project_reclaim_leases',
+      description:
+        '回收过期租约：把「认领者已经消失、租约已过期」的任务解回 ready/draft。'
+        + '不回收会造成静默死锁——别人认领会一直报「已被 X 认领」，而 X 早就不在了。'
+        + '**恢复的第一步就该调它**。',
+      parameters: {
+        projectId: { type: 'string', description: '限定项目（省略=全部项目）' },
+      },
+      output: textOut(),
+      execute: (async (args: any) => {
+        try {
+          const { reclaimed } = store.reclaimExpiredLeases(
+            args.projectId === undefined ? {} : { projectId: args.projectId },
+          )
+          if (reclaimed.length === 0) return { text: '（没有过期租约）' }
+          const lines = reclaimed.map(
+            (r) =>
+              `· ${r.taskId} ${r.title}：${r.previousStatus} → ${r.nextStatus}`
+              + `（原认领者 ${r.ownerSessionId ?? '未知'}，租约 ${r.leaseExpiredAt} 已过期`
+              + `${r.overdueMs === null ? '' : ` ${Math.round(r.overdueMs / 60000)} 分钟`}）`,
+          )
+          return {
+            text: `♻ 回收 ${reclaimed.length} 条过期租约：\n${lines.join('\n')}`
+              + '\n（只解死锁、不自动重新派活——派活是判断，判断归你）',
+          }
+        } catch (e) {
+          return { text: renderError(e) }
+        }
+      }) as never,
+    }) as ToolDefinition,
+  )
+
+  tools.push(
+    defineTool({
+      name: 'project_reconcile_task',
+      description:
+        '对账：拿外部事实核这个任务的状态，报出不一致（状态说完成了但验收不成立 / 证据指向的路径不存在 / 有失败的外部操作）。'
+        + '**只报告不改状态**——改要判断。恢复跨会话时用它，别靠对话历史猜。',
+      parameters: {
+        taskId: { type: 'string', description: '任务 id' },
+      },
+      output: textOut(),
+      execute: (async (args: any) => {
+        try {
+          const r = store.reconcileTask({ taskId: args.taskId })
+          const accLines = r.acceptance.map(
+            (a) => `  ${a.state === 'ok' ? '✓' : a.state === 'missing' ? '✗' : '?'} ${a.condition} —— ${a.detail}`,
+          )
+          const evLines = r.evidenceProbes.map(
+            (p) => `  ${p.exists === true ? '✓' : p.exists === false ? '✗' : '·'} ${p.entry} —— ${p.note}`,
+          )
+          const driftBlock =
+            r.drift.length === 0
+              ? '\n状态与外部事实一致（未发现漂移）'
+              : `\n⚠ 漂移 ${r.drift.length} 处：\n${r.drift.map((d) => `  · ${d}`).join('\n')}`
+          return {
+            text:
+              `对账 ${r.taskId}（当前 ${r.status}）`
+              + `\n验收条件 ${r.acceptance.length} 条：\n${accLines.join('\n') || '  （未声明）'}`
+              + `\n证据 ${r.evidenceProbes.length} 条：\n${evLines.join('\n') || '  （无）'}`
+              + `\n外部操作 ${r.operations.length} 条`
+              + driftBlock,
+          }
         } catch (e) {
           return { text: renderError(e) }
         }
