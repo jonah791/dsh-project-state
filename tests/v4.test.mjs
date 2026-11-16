@@ -164,6 +164,47 @@ test('min_lines 不达标 ⇒ 拒绝；达标 ⇒ 通过（数据完整性可被
   }
 })
 
+test('被闸门拒绝要落成正事件 —— 「试过被拒」与「压根没试」必须在账本上可区分', () => {
+  // 这条测试的存在理由（2026-11-16 exp-04 实测暴露）：
+  // 拒绝原本是纯 throw，抛在 appendEvent 之前 ⇒ 账本里只剩「没有 TASK_COMPLETED」。
+  // 于是「调了、被拒、转 blocked」与「压根没调、直接 blocked」留下**完全相同的痕迹**，
+  // 唯一差别是执行者自己在 blocked note 里写的几个字 —— 而自述正是机制要取代的东西。
+  // 「从缺席推断有人试过」= 把「没有证据」当成「证据是空」。
+  const ws = tmpWorkspace()
+  try {
+    writeFileSync(path.join(ws, 'kline.csv'), 'h\n1\n2\n') // 3 行
+    const { store } = setup(ws)
+
+    // A：调了 complete_task，被闸门拒绝
+    const tried = taskAtReview(store, { acceptance: ['min_lines:kline.csv:10'] })
+    assert.throws(() => finish(store, tried.taskId), (e) => /仅 3 行/.test(e.message))
+
+    // B：把状态推到 review 但从不尝试完成（对照组）
+    const never = taskAtReview(store, { acceptance: ['min_lines:kline.csv:10'] })
+
+    const rejects = store
+      .getEvents(PROJECT.projectId)
+      .filter((e) => e.eventType === 'TASK_ACCEPTANCE_REJECTED')
+
+    // 核心断言：有且仅有 A 在账本上留下拒绝事件
+    assert.equal(rejects.length, 1, `期望 1 条拒绝事件，实际 ${rejects.length}`)
+    assert.equal(rejects[0].taskId, tried.taskId)
+    assert.notEqual(rejects[0].taskId, never.taskId)
+
+    // 拒绝理由必须由机器写：带条件原文与实测 detail，不是执行者的形容词
+    const failed = rejects[0].data.failed
+    assert.equal(failed.length, 1)
+    assert.equal(failed[0].condition, 'min_lines:kline.csv:10')
+    assert.match(failed[0].detail, /仅 3 行/)
+
+    // 两边都没有 completed —— 单看这一条，A 与 B 不可区分（这正是加事件的动因）
+    const completed = store.getEvents(PROJECT.projectId).filter((e) => e.eventType === 'TASK_COMPLETED')
+    assert.equal(completed.length, 0)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
 test('min_lines 的路径含 Windows 盘符冒号也能正确切开（从右往左切）', () => {
   const ws = tmpWorkspace()
   try {

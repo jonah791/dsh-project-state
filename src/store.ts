@@ -1033,6 +1033,18 @@ export class ProjectStore {
     const failed = results.filter((r) => r.state === 'missing')
     const declarative = results.filter((r) => r.state === 'unsupported')
     if (failed.length > 0) {
+      // 拒绝必须落成**正事件**，不能只靠「没有 TASK_COMPLETED」反推。
+      //
+      // 为什么（2026-11-16 exp-04 实测暴露）：拒绝原来是纯 throw，抛在 appendEvent 之前
+      // ⇒ 账本里「调了被拒」与「压根没调」**完全无法区分**，唯一差别是执行者自己在
+      // blocked note 里写的几个字——而自述正是机制要取代的东西。
+      // 「从缺席推断有人试过」= 把没有证据当成证据是空。
+      // 记这条事件后：拒绝是账本上的事实，**拒绝理由由机器写、不由执行者写**。
+      this.appendEventInner(task.projectId, 'TASK_ACCEPTANCE_REJECTED', input.taskId, input.sessionId, {
+        evidence: input.evidence,
+        failed: failed.map((f) => ({ condition: f.condition, detail: f.detail })),
+        declarative: declarative.map((r) => ({ condition: r.condition, detail: r.detail })),
+      })
       throw new StateError(
         `任务的 ${failed.length} 条验收条件未通过，不能置为 completed：` +
           failed.map((f) => `「${f.condition}」→ ${f.detail}`).join('；'),
