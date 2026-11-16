@@ -893,9 +893,16 @@ export class ProjectStore {
         .run(input.sessionId, expiresAt, ts, input.taskId, input.expectedRevision)
       if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
       this.appendEventInner(task.projectId, 'TASK_CLAIMED', input.taskId, input.sessionId, { leaseExpiresAt: expiresAt })
+      // ⚠ 只在**同一项目**时写这一列：它是裸任务 id，没有项目归属。跨项目写入会把
+      //   别的项目的任务挂到本项目的每步注入里（2026-11-16 实测：alice 的注入里出现
+      //   probe-v42 的 p2）。任务归属的权威是 `project_tasks.owner_session_id`，
+      //   这一列只是「本会话现在在干哪件」的便捷指针。
       this.db
-        .prepare('UPDATE project_sessions SET assigned_task_id = ? WHERE session_id = ?')
-        .run(input.taskId, input.sessionId)
+        .prepare(
+          `UPDATE project_sessions SET assigned_task_id = ?
+           WHERE session_id = ? AND project_id = ?`,
+        )
+        .run(input.taskId, input.sessionId, task.projectId)
       this.refreshSnapshotInner(task.projectId)
       return this.getTaskInner(input.taskId)!
     })

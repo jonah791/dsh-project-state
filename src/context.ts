@@ -43,7 +43,14 @@ export interface SnapshotView {
 export interface RenderInput {
   snapshot: SnapshotView
   link: SessionLink
-  /** 这个 session 名下的任务（owner 是自己且未完成）；没有则 null */
+  /**
+   * **本项目内**、owner 是自己的未终结任务；没有则 null。
+   *
+   * ⚠ 调用方必须按项目过滤后再传进来（`store.listTasks(link.projectId)` 里找），
+   * **不要**从 `link.assignedTaskId` 反查——那一列是裸任务 id、没有项目归属，
+   * 2026-11-16 实测它把 `probe-v42` 的 p2 挂进了 `alice` 的注入。
+   * 渲染层另有 `myTask.projectId === snapshot.projectId` 的兜底判断。
+   */
   myTask: Task | null
 }
 
@@ -100,16 +107,27 @@ export function renderProjectContext(input: RenderInput): string {
    * 「你的任务：ps-e2e … completed（revision 3）」+「验收条件：…」——
    * 纯租金零信息量，而且它会让「我还欠着什么」这个判断长期悬着。
    * 做完了就该消失，而不是变成一个成就徽章。
+   *
+   * **2026-11-16 再加一条：必须是本项目的任务。**
+   * 事故形状：本会话 link.projectId = `alice`，而注入里写着
+   * 「你的任务：p2 探针任务 … review（revision 2）」——p2 其实在 `probe-v42`。
+   * 根因是 `project_sessions.assigned_task_id` 是一列**裸任务 id、没有项目归属**，
+   * `claimTask` 无条件覆盖它，于是跨项目的任务被挂到了本项目标题下。
+   * 这一步最危险的地方在于**它读起来完全正常**：同一时刻 `project_get_status alice`
+   * 明明报「0 待验收」，两个读数互相矛盾，却没有任何东西会去对账。
+   * ⇒ 归属必须显式判，不能靠「我名下只有一个任务」这个假设。
    */
-  const activeTask = myTask !== null && myTask.status !== 'completed' && myTask.status !== 'cancelled' ? myTask : null
+  const isMineHere = myTask !== null && myTask.projectId === s.projectId
+  const activeTask =
+    isMineHere && myTask.status !== 'completed' && myTask.status !== 'cancelled' ? myTask : null
 
   if (activeTask !== null) {
     lines.push(`你的任务：${activeTask.taskId} ${activeTask.title} · ${activeTask.status}（revision ${activeTask.revision}）`)
     if (activeTask.acceptance.length > 0) lines.push(`验收条件：${activeTask.acceptance.join(' / ')}`)
-  } else if (link.assignedTaskId !== null && myTask === null) {
-    // 有记录但取不到详情（异常态）——如实说，别假装没有
-    lines.push(`你的任务：${link.assignedTaskId}（未取到详情——用 project_list_tasks 查）`)
   } else {
+    // ⚠ 这里**不再**回退到 `link.assignedTaskId` 去安慰性地打一行
+    // 「你的任务：X（未取到详情）」：那一列没有项目归属，回退等于把串台重新引回来。
+    // 别的项目里属于我的任务，等项目上下文切过去时自然会显示。
     lines.push('你的任务：无（用 project_claim_task 认领一个）')
   }
 

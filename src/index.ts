@@ -360,7 +360,20 @@ export function apply(ctx: Context, config: Config): void {
       return decision
     }
 
-    const myTask = link.assignedTaskId !== null ? store.getTask(link.assignedTaskId) : null
+    // myTask 从**任务行**派生（本项目 + owner 是自己 + 未终结）。
+    //
+    // ⚠ 不读 `link.assignedTaskId`（2026-11-16 事故）：那是一列**裸任务 id、没有项目归属**，
+    //   而 `claimTask` 会无条件覆盖它。于是本会话 link.projectId = alice、却在 alice 的
+    //   注入里显示「你的任务：p2 …」——p2 属于 probe-v42。两个读数（注入说 p2 待验收 /
+    //   `project_get_status alice` 说 0 待验收）当场矛盾，而没有东西去对账。
+    //   权威记在 `project_tasks.owner_session_id`，项目归属记在 `project_tasks.project_id`，
+    //   所以派生一定要走任务行本身。
+    const myTask =
+      store
+        .listTasks(link.projectId)
+        .find(
+          (t) => t.ownerSessionId === sessionId && t.status !== 'completed' && t.status !== 'cancelled',
+        ) ?? null
     const digest = renderProjectContext({ snapshot, link, myTask })
 
     signal.throwIfAborted()

@@ -551,6 +551,48 @@ test('进行中的任务照常显示（别把「过滤已完成」写成了「�
   assert.match(text, /验收条件：x/)
 })
 
+// ─────────────── 跨项目串台（2026-11-16 线上实测） ───────────────
+//
+// 事故形状：本会话 link.projectId = alice，注入里却写着
+// 「你的任务：p2 探针任务 … review（revision 2）」——p2 属于 probe-v42。
+// 同一时刻 `project_get_status alice` 报「0 待验收」，两个读数矛盾却没人对账。
+// 根因：`project_sessions.assigned_task_id` 是**裸任务 id、无项目归属**，
+// claimTask 无条件覆盖它。下面两条测试分别钉住读侧与写侧。
+
+test('别的项目的任务不占本项目的「你的任务」行', () => {
+  const { store } = setup()
+  store.createProject({ projectId: 'P002', title: '另一个项目', goal: 'g', goalSource: 'tests' })
+  store.createTask({ taskId: 'X1', projectId: 'P002', title: '别的项目的活' })
+  store.claimTask({ taskId: 'X1', sessionId: 'S100', expectedRevision: 0 })
+
+  const text = renderProjectContext({
+    snapshot: store.getSnapshot('P001'),
+    link: store.getSessionLink('S100'),
+    myTask: store.getTask('X1'), // ← 线上就是这样递进来的（从裸 id 反查）
+  })
+
+  assert.doesNotMatch(text, /你的任务：X1/, '别的项目的任务不能出现在本项目注入里')
+  assert.doesNotMatch(text, /验收条件：/, '更不能把它的验收条件带过来')
+  assert.match(text, /你的任务：无（用 project_claim_task 认领一个）/)
+})
+
+test('跨项目认领不改写本会话的任务指针（权威归属在任务行上）', () => {
+  const { store } = setup()
+  store.createProject({ projectId: 'P002', title: '另一个项目', goal: 'g', goalSource: 'tests' })
+  store.createTask({ taskId: 'X1', projectId: 'P002', title: '别的项目的活' })
+  store.claimTask({ taskId: 'X1', sessionId: 'S100', expectedRevision: 0 })
+
+  // 归属照常记在任务行上（这是权威）
+  assert.equal(store.getTask('X1').ownerSessionId, 'S100')
+  // 但会话行上的裸指针保持空——写进去就意味着下一次注入串台
+  assert.equal(store.getSessionLink('S100').assignedTaskId, null)
+
+  // 同项目内认领照常写指针（别把「跨项目不写」写成「永远不写」）
+  store.createTask({ taskId: 'T1', projectId: 'P001', title: '本项目的活' })
+  store.claimTask({ taskId: 'T1', sessionId: 'S100', expectedRevision: 0 })
+  assert.equal(store.getSessionLink('S100').assignedTaskId, 'T1')
+})
+
 test('缺 sessionId ⇒ 报「缺 sessionId」，不能崩成 SQLite parameter 4', () => {
   const { store } = setup()
   store.createTask({ taskId: 'T1', projectId: 'P001', title: 'x' })
