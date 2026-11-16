@@ -320,6 +320,84 @@ test('time_span 的路径含 Windows 盘符冒号也能正确切开（从右往�
   }
 })
 
+test('max_gap_days 抓住 time_span 抓不到的「中间大洞」—— 首末都对，中间缺一年', () => {
+  const ws = tmpWorkspace()
+  try {
+    // 构造：2023-01-01~01-03 有数据，然后直接跳到 2024-01-01~01-03。
+    // min_lines 达标（6 行 + 表头）、time_span 的起止也都写对了 ⇒ 只有「相邻间隔」能看出来。
+    const lines = ['datetime,close']
+    for (const d of ['2023-01-01', '2023-01-02', '2023-01-03', '2024-01-01', '2024-01-02', '2024-01-03']) {
+      lines.push(`${d} 09:00:00,100`)
+    }
+    writeFileSync(path.join(ws, 'hole.csv'), lines.join('\n') + '\n')
+
+    // ① 另两条判据都放行（这就是它们各自的诚实边界，不是 bug）
+    const ok1 = evaluateAcceptance(['min_lines:hole.csv:7', 'time_span:hole.csv:2023-01-01:2024-01-03'], ws)
+    assert.deepEqual(ok1.map((r) => r.state), ['ok', 'ok'], `另两条应放行，实际 ${JSON.stringify(ok1)}`)
+
+    // ② max_gap_days 判不通过，且 detail 要指出洞在哪（不然人得自己去猜）
+    const bad = evaluateAcceptance(['max_gap_days:hole.csv:datetime:15'], ws)
+    assert.equal(bad[0].state, 'missing', `期望 missing，实际 ${JSON.stringify(bad[0])}`)
+    assert.match(bad[0].detail, /相邻最大间隔 3[0-9]{2}\.\d\d 天 > 15 天（2023-01-03 09:00:00 → 2024-01-01 09:00:00）/)
+
+    // ③ 走完整条闸门：completeTask 必须被拒（不是只在 evaluateAcceptance 里对）
+    const { store } = setup(ws)
+    const t = taskAtReview(store, { acceptance: ['max_gap_days:hole.csv:datetime:15'] })
+    assert.throws(() => finish(store, t.taskId), (e) => /相邻最大间隔/.test(e.message))
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('max_gap_days 不被正常休市顶红 —— 阈值 15 天要能容下周末与春节', () => {
+  const ws = tmpWorkspace()
+  try {
+    // 周五收盘 → 下周一开盘（3 天）；春节长假 2026-02-13 → 2026-02-23（10 天）
+    const lines = [
+      'datetime,close',
+      '2026-02-06 15:00:00,100', // 周五
+      '2026-02-09 09:00:00,101', // 下周一（3 天）
+      '2026-02-13 15:00:00,102', // 春节前最后一天
+      '2026-02-23 09:00:00,103', // 春节后（10 天）
+    ]
+    writeFileSync(path.join(ws, 'holiday.csv'), lines.join('\n') + '\n')
+    const r = evaluateAcceptance(['max_gap_days:holiday.csv:datetime:15'], ws)
+    assert.equal(r[0].state, 'ok', `正常休市不应误报，实际 ${JSON.stringify(r[0])}`)
+    // ⚠ 是 9.75 不是 10：15:00 收盘 → 09:00 开盘，两头差 6 小时。第一版断言写 10.00 就红了——
+    //   红的是我的算术，不是实现（差 6 小时正是真实形状：长假前后都不是零点对齐）。
+    assert.match(r[0].detail, /相邻最大间隔 9\.75 天 ≤ 15 天/)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('max_gap_days fail-closed：时间倒退 / 列名不存在 / 语法错都不许算通过', () => {
+  const ws = tmpWorkspace()
+  try {
+    // ① 时间倒退：乱序下「相邻差」没有意义 ⇒ missing（不是悄悄算出个 0）
+    writeFileSync(path.join(ws, 'back.csv'), 'datetime,close\n2026-01-02 09:00:00,1\n2026-01-01 09:00:00,2\n')
+    const back = evaluateAcceptance(['max_gap_days:back.csv:datetime:15'], ws)
+    assert.equal(back[0].state, 'missing')
+    assert.match(back[0].detail, /时间戳非单调/)
+
+    // ② 列名写错 / 语法错 / 阈值非法 ⇒ unsupported（要人去改条件，而不是静默跳过）
+    const wrongCol = evaluateAcceptance(['max_gap_days:back.csv:ts:15'], ws)
+    assert.equal(wrongCol[0].state, 'unsupported')
+    assert.match(wrongCol[0].detail, /表头没有列 ts/)
+
+    for (const cond of ['max_gap_days:only-two', 'max_gap_days:back.csv:datetime:0', 'max_gap_days:back.csv:datetime:abc', 'max_gap_days:back.csv::15']) {
+      const r = evaluateAcceptance([cond], ws)
+      assert.equal(r[0].state, 'unsupported', `${cond} 应判 unsupported，实际 ${JSON.stringify(r[0])}`)
+    }
+
+    // ③ 声明时刻也要能看出它是**可判**的（否则它就悄悄降级成声明性条件）
+    const cls = classifyAcceptance(['max_gap_days:whatever.csv:datetime:15'])
+    assert.equal(cls.judgeable.length, 1, `max_gap_days 必须可判，实际 ${JSON.stringify(cls)}`)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
 test('classifyAcceptance：可判 / 不可判 在声明时刻就分得开（unsupported 是静默降级，必须提前报）', () => {
   // 关键判据不是「文件在不在」——是「这条语法有没有机制能验它」。
   // 文件不存在也算**可判**（完成那天它会出现）；自由文本与坏语法才算不可判。
@@ -328,12 +406,13 @@ test('classifyAcceptance：可判 / 不可判 在声明时刻就分得开（unsu
     'min_lines:whatever.csv:1000',
     'time_span:whatever.csv:2011-01-04:2026-11-13',
     'json_key:whatever.json:rows',
+    'max_gap_days:whatever.csv:datetime:15',
     '跑通全池回测',
     'time_span:只有两段',
     'min_lines:没有数字',
     '',
   ])
-  assert.equal(cls.judgeable.length, 4, `可判应 4 条，实际 ${JSON.stringify(cls.judgeable)}`)
+  assert.equal(cls.judgeable.length, 5, `可判应 5 条，实际 ${JSON.stringify(cls.judgeable)}`)
   assert.equal(cls.unjudgeable.length, 4, `不可判应 4 条，实际 ${JSON.stringify(cls.unjudgeable.map((u) => u.condition))}`)
   // 反面对照：坏语法不许被静默算成可判——否则「声明时刻的警告」就是假的
   const names = cls.unjudgeable.map((u) => u.condition)

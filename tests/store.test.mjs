@@ -662,6 +662,30 @@ test('缺 projectId ⇒ 报「缺 projectId」，不能崩成 SQLite parameter 1
   }
 })
 
+test('缺 taskId ⇒ 报「缺 taskId」，不能崩成 SQLite parameter 1（同一个病的第二处）', () => {
+  const { store } = setup()
+  // 2026-11-16 第二次实测：`project_create_task` 漏传 taskId 时同样报
+  // `Provided value cannot be bound to SQLite parameter 1`。上一轮只给 projectId 加了闸，
+  // 就是「修一个入口、漏一族入口」——这次闸放在所有任务操作的共同入口 getTaskInner 上。
+  for (const bad of [undefined, null, '', '   ']) {
+    assert.throws(
+      () => store.createTask({ taskId: bad, projectId: 'P001', title: 't' }),
+      (e) => e instanceof StateError && /缺 taskId/.test(e.message),
+      `createTask taskId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+    assert.throws(
+      () => store.getTask(bad),
+      (e) => e instanceof StateError && /缺 taskId/.test(e.message),
+      `getTask taskId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+  }
+  // 反向：title 空也要报「缺 title」，而不是建出一个没有标题的任务
+  assert.throws(
+    () => store.createTask({ taskId: 'T-null-title', projectId: 'P001', title: '' }),
+    (e) => e instanceof StateError && /缺 title/.test(e.message),
+  )
+})
+
 test('appendEvent 传 undefined 的 actor 不崩（最后一关归一化）', () => {  const { store } = setup()
   // 防御纵深：就算有路径绕过 assertSessionId，落库这一关也不许把 undefined 送进 SQL
   const ev = store.appendEvent('P001', 'MANUAL_NOTE', { a: 1 }, undefined, undefined)

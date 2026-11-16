@@ -214,6 +214,7 @@ ctx.reflect.get('projectState', false) as ProjectLookup | undefined
 - **无 `Decision Registry`**（主人设计的第 3 个领域）：决策目前只能靠记忆库的 `grounding` 字段，
   本插件没做表。**这是有意的**——先打通主链路，别一次做六期。
 - **无内容验收**：`complete_task` 只验状态机与证据非空。
+- **`max_gap_days` 只抓「相邻两行之间」的洞**（2026-11-16 加，76 测试）：整段时间缺失它能抓（那一段的两端相邻即成了一个大间隔），但「每天都在、每天少一半」它抓不到（那要按交易日密度判，本版没有）。三条判据互补，谁也不能替代谁：`min_lines` 管量、`time_span` 管首末、`max_gap_days` 管中间。⚠ 单位定为「天」是实测结果不是偏好——分钟级数据跨休市天然是大缺口（实测 10.75 天），按分钟写会把休市与真缺口混在一起。
 - **无 `Operation Journal`**：工具执行成功但结果未提交时（进程崩溃）的对账没做，属 Phase 5。
 - **单机**：SQLite + WAL，多进程共享同一文件可行，多机要换 PostgreSQL。
 - **`injected` 标记在进程内**：进程重启后首个 pre-step 会重注入一次（**这是期望行为**，不是 bug）。

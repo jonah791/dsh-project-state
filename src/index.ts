@@ -520,7 +520,7 @@ export function apply(ctx: Context, config: Config): void {
                 `\n⚠ ${cls.unjudgeable.length} 条**机器判不了**，只会被当声明：`
                 + cls.unjudgeable.map((u) => `「${u.condition}」`).join(' · ')
                 + '\n  这意味着不会有任何机制替你验它们，完成时的验证强度只会是「部分」。'
-                + '\n  可行写法：file:<path> / min_lines:<path>:<n> / time_span:<path>:<start>:<end> / json_key:<path>:<key>'
+                + '\n  可行写法：file:<path> / min_lines:<path>:<n> / time_span:<path>:<start>:<end> / max_gap_days:<path>:<col>:<n> / json_key:<path>:<key>'
                 + '\n  （若你确信语法没错，那多半是**运行中的进程还在用旧构建**——重启后才生效。）'
             }
           }

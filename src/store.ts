@@ -89,7 +89,8 @@ function countLinesUpTo(abs: string, limit: number): number {
  * ## 它治不了什么（诚实标注）
  *
  * 只读两端 ⇒ **中间有大洞查不出来**（首末日期都对，中间缺半年）。那需要全量扫描，
- * 代价完全不同，留给独立的 `max_gap_min` 判据（本版未实现）。
+ * 代价完全不同，由独立的 `max_gap_days` 判据承担（2026-11-16 已实现。注意单位是「天」不是「分钟」，
+ * 理由见 `scanMaxGapDays` 头注：分钟级数据跨休市天然是大缺口，按分钟写会与「缺口」混在一起）。
  * ⇒ 本判据的定位是「防残缺样本」，不是「防所有数据质量问题」。
  */
 function readHeadTailDates(abs: string, windowBytes = 65536): { first: string | null; last: string | null } {
@@ -140,6 +141,88 @@ function readHeadTailDates(abs: string, windowBytes = 65536): { first: string | 
 }
 
 /**
+ * 全量扫一遍时间戳列，返回相邻两行的最大间隔（单位：**天**）。
+ *
+ * ## 为什么这条必须全扫，而 `time_span` 只读两端
+ *
+ * `time_span` 只证明「首末覆盖到位」——中间缺半年它看不见（首末都对）。这一条补那个洞。
+ * 代价是**一次全文件解析**，所以先量代价再写：2026-11-16 实测（8.3 万行 / 8.4 MB 的
+ * MA605.csv）最直白写法（整读 + 逐行 split + Date.parse）68.7 ms，按逗号位索引提取 35.3 ms
+ * —— 远低于预注册的 200 ms 上限，所以同步实现可接受（`evaluateAcceptance` 是同步函数，
+ * 跑在 `completeTask` 的 SQL 事务里，异步会把它拆成两段）。
+ *
+ * ## 单位为什么是「天」而不是「分钟」
+ *
+ * 最初的设计是 `max_gap_min`（相邻时间戳 ≤ n 分钟）。**实测直接否掉它**：分钟级 K 线只含
+ * 交易时段，跨周末与长假天然就是大缺口——MA605 最大相邻间隔 15,481 分钟（10.75 天）、
+ * MA103 11,161 分钟（7.75 天），那是春节与国庆，不是数据问题。要让分钟判据不误报，n 得设到
+ * 17,000 以上，于是「11 天的假 vs 12 天的洞」它分不开。⇒ 改用「天」，阈值取 15
+ * （中国最长连续休市 ≈ 9 天春节 + 周末），既能抓「缺半年」，又不会被正常休市顶红。
+ *
+ * ## 边界（诚实标注）
+ *
+ * - 只抓**相邻两行之间**的空洞。它**不能替代**另外两条：`min_lines` 管量、
+ *   `time_span` 管首末、本条管中间——三者互补，任一单独用都会留假绿。
+ * - 不认时区：按本机时区解析。全文件口径一致时只影响绝对值、不影响间隔。
+ * - 非单调（时间倒退）⇒ 返回失败而不是硬算：乱序下「相邻差」没有意义。
+ * - 列名按**表头精确匹配**（不猜别名）。表头缺失或列名写错 ⇒ 报 unsupported，让人改条件，
+ *   而不是悄悄跳过（把判据跳过 = 假绿）。
+ */
+type GapScan =
+  | { ok: true; maxDays: number; from: string | null; to: string | null; rows: number }
+  | { ok: false; why: string; syntax: boolean }
+
+function scanMaxGapDays(abs: string, col: string): GapScan {
+  const text = readFileText(abs)
+  const nl = text.indexOf('\n')
+  if (nl < 0) return { ok: false, why: '文件只有一行（没有数据行）', syntax: true }
+  const head = text.slice(0, nl).replace(/^\uFEFF/, '').split(',').map((s) => s.trim())
+  const idx = head.indexOf(col)
+  if (idx < 0) {
+    const shown = head.slice(0, 8).join(',') + (head.length > 8 ? ' …' : '')
+    return { ok: false, why: `表头没有列 ${col}（表头：${shown}）`, syntax: true }
+  }
+  let prevT = Number.NaN
+  let prevCell = ''
+  let maxDays = 0
+  let from: string | null = null
+  let to: string | null = null
+  let rows = 0
+  let pos = nl + 1
+  while (pos < text.length) {
+    let end = text.indexOf('\n', pos)
+    if (end < 0) end = text.length
+    // 只取到第 idx 个逗号为止：够用，且不必为每行建一个数组（实测快一倍）
+    let s = pos
+    let broken = false
+    for (let c = 0; c < idx; c += 1) {
+      const comma = text.indexOf(',', s)
+      if (comma < 0 || comma > end) { broken = true; break }
+      s = comma + 1
+    }
+    let e = broken ? -1 : text.indexOf(',', s)
+    if (e < 0 || e > end) e = end
+    const cell = broken ? '' : text.slice(s, e).trim()
+    pos = end + 1
+    if (cell === '') continue
+    const t = Date.parse(cell.replace(' ', 'T'))
+    if (Number.isNaN(t)) continue
+    rows += 1
+    if (!Number.isNaN(prevT)) {
+      if (t < prevT) {
+        return { ok: false, why: `时间戳非单调：${prevCell} → ${cell}（本判据要求按时间升序）`, syntax: false }
+      }
+      const d = (t - prevT) / 86_400_000
+      if (d > maxDays) { maxDays = d; from = prevCell; to = cell }
+    }
+    prevT = t
+    prevCell = cell
+  }
+  if (rows < 2) return { ok: false, why: `可用时间戳只有 ${rows} 行（至少 2 行才能算相邻间隔）`, syntax: true }
+  return { ok: true, maxDays, from, to, rows }
+}
+
+/**
  * 判定一组验收条件（v4 · 创新点三的核心）。
  *
  * ## 支持的机器可判语法
@@ -149,9 +232,13 @@ function readHeadTailDates(abs: string, windowBytes = 65536): { first: string | 
  * | `file:<path>` | 文件存在且非空 |
  * | `min_lines:<path>:<n>` | 文件至少有 n 行 |
  * | `time_span:<path>:<start>:<end>` | 文件**头尾**的日期覆盖 [start, end]（YYYY-MM-DD，只读两端 64KB） |
+ * | `max_gap_days:<path>:<col>:<n>` | **中间**没有大洞：时间戳列相邻两行的最大间隔 ≤ n 天（全扫） |
  * | `json_key:<path>:<key>` | 文件是 JSON 对象且含该顶层键 |
  *
  * 其余一律 `unsupported`（声明性条件）。
+ *
+ * `min_lines` / `time_span` / `max_gap_days` 是**互补的三条**，不是三条可选的越强越好：
+ * 量、首末、中间各管一件事，任一单独用都会留假绿（§8 L7 说的「机制只执行被声明的条件」）。
  *
  * ## 为什么不是「更多语法」
  *
@@ -272,6 +359,57 @@ export function evaluateAcceptance(conditions: string[], workspace: string | nul
           condition: cond,
           state: 'ok',
           detail: `${abs} 覆盖 ${first} → ${last}（要求 ${startArg} → ${endArg}）`,
+        }
+      }
+
+      if (cond.startsWith('max_gap_days:')) {
+        // 从右往左切两次：先切出 n，再切出列名，剩下的是 path。
+        // 顺序不能反——Windows 盘符与列名都可能含冒号，只有 n 的位置是确定的（在最右）。
+        const rest = cond.slice('max_gap_days:'.length)
+        const cutN = rest.lastIndexOf(':')
+        const cutCol = cutN > 0 ? rest.lastIndexOf(':', cutN - 1) : -1
+        if (cutCol <= 0 || cutN <= cutCol) {
+          return {
+            condition: cond,
+            state: 'unsupported',
+            detail: '语法应为 max_gap_days:<path>:<col>:<n>（n 为正整数天）',
+          }
+        }
+        const pathArg = rest.slice(0, cutCol)
+        const colArg = rest.slice(cutCol + 1, cutN).trim()
+        const nArg = rest.slice(cutN + 1).trim()
+        if (colArg === '') {
+          return { condition: cond, state: 'unsupported', detail: '时间戳列名不能为空' }
+        }
+        const n = Number(nArg)
+        if (!Number.isInteger(n) || n <= 0) {
+          return { condition: cond, state: 'unsupported', detail: `间隔上限须为正整数天：${nArg}` }
+        }
+        const abs = resolveAcceptancePath(pathArg, workspace)
+        const st = statSync(abs, { throwIfNoEntry: false })
+        if (st === undefined) return { condition: cond, state: 'missing', detail: `文件不存在：${abs}` }
+        if (!st.isFile()) return { condition: cond, state: 'missing', detail: `不是常规文件：${abs}` }
+        const scan = scanMaxGapDays(abs, colArg)
+        if (!scan.ok) {
+          // 语法/列名/行数不足 ⇒ unsupported（条件写错，要人去改）；
+          // 其余（读失败、非单调）⇒ missing（判不了就不通过，fail-closed）
+          return {
+            condition: cond,
+            state: scan.syntax ? 'unsupported' : 'missing',
+            detail: `${scan.why}：${abs}`,
+          }
+        }
+        if (scan.maxDays > n) {
+          return {
+            condition: cond,
+            state: 'missing',
+            detail: `相邻最大间隔 ${scan.maxDays.toFixed(2)} 天 > ${n} 天（${scan.from} → ${scan.to}）：${abs}`,
+          }
+        }
+        return {
+          condition: cond,
+          state: 'ok',
+          detail: `${abs} 相邻最大间隔 ${scan.maxDays.toFixed(2)} 天 ≤ ${n} 天（${scan.rows} 行）`,
         }
       }
 
@@ -544,6 +682,20 @@ function assertSessionId(value: unknown, where: string): asserts value is string
   }
 }
 
+function assertTaskId(value: unknown, where: string): asserts value is string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    // 2026-11-16 第二次实测（同一个病的另一处）：`project_create_task` 漏传 taskId 时同样报
+    // 「Provided value cannot be bound to SQLite parameter 1」。上一轮只给 projectId 加了闸，
+    // 就是「修一个入口、漏一族入口」——所以这次把它放在**所有任务操作的共同入口**
+    // （`getTaskInner`）与 `createTask` 的两处 SQL 之前，而不是每个工具各加一遍。
+    throw new StateError(
+      `${where} 缺 taskId（收到 ${JSON.stringify(value)}）。`
+        + '任务 id 是显式参数、不自动生成（要可预期）；'
+        + '留空会让 undefined 流进 SQLite 的 WHERE 子句，报出指向不了真因的「parameter 1 不能绑定」。',
+    )
+  }
+}
+
 function assertProjectId(value: unknown, where: string): asserts value is string {
   if (typeof value !== 'string' || value.trim() === '') {
     // 2026-11-16 实测：`project_get_status` 漏传 projectId 时报的是
@@ -793,6 +945,10 @@ export class ProjectStore {
     dependencies?: string[]
     acceptance?: string[]
   }): Task {
+    assertTaskId(input.taskId, '建任务')
+    if (typeof input.title !== 'string' || input.title.trim() === '') {
+      throw new StateError(`建任务 缺 title（收到 ${JSON.stringify(input.title)}）——标题是给人看的唯一抓手，不许空。`)
+    }
     if (this.getProjectInner(input.projectId) === null) throw new StateError(`项目 ${input.projectId} 不存在`)
     const deps = input.dependencies ?? []
     for (const dep of deps) {
@@ -873,6 +1029,9 @@ export class ProjectStore {
   }
 
   private getTaskInner(taskId: string): Task | null {
+    // 所有任务操作的共同入口：缺 taskId 在这里拦一次，就覆盖 claim / report / complete /
+    // block / release / reconcile / getTask 全部（不必每个工具各写一遍，写一遍就漏一处）。
+    assertTaskId(taskId, '读任务')
     const r = this.db.prepare('SELECT * FROM project_tasks WHERE task_id = ?').get(taskId) as any
     return r === undefined ? null : this.toTask(r)
   }
