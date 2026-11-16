@@ -544,6 +544,20 @@ function assertSessionId(value: unknown, where: string): asserts value is string
   }
 }
 
+function assertProjectId(value: unknown, where: string): asserts value is string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    // 2026-11-16 实测：`project_get_status` 漏传 projectId 时报的是
+    // 「Provided value cannot be bound to SQLite parameter 1」——**缺参数错被报成
+    // 数据库绑定错**，于是人会去查库、查 schema，而真因是调用少了一个字段。
+    // 与 `assertSessionId` 同一个病，只是位置不同：判据要在**进入 SQL 之前**拦。
+    throw new StateError(
+      `${where} 缺 projectId（收到 ${JSON.stringify(value)}）。`
+        + '传项目 id（如 alice / probe-v42）；'
+        + '留空会让 undefined 一路流进 SQLite 的 WHERE 子句，报出「parameter 1 不能绑定」这种指向不了真因的话。',
+    )
+  }
+}
+
 function parseJsonArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw)
@@ -823,8 +837,39 @@ export class ProjectStore {
   }
 
   listTasks(projectId: string): Task[] {
+    assertProjectId(projectId, '列任务')
     const rows = this.db.prepare('SELECT * FROM project_tasks WHERE project_id = ? ORDER BY created_at').all(projectId) as any[]
     return rows.map((r) => this.toTask(r))
+  }
+
+  /**
+   * 注入层对账：会话行上的任务指针指向**别的项目**的任务时，落事件 + 自愈清指针。
+   *
+   * 为什么需要它（2026-11-16 事故）：`project_sessions.assigned_task_id` 是一列
+   * **裸任务 id、没有项目归属**，写入侧曾经无条件覆盖它，于是 `probe-v42` 的任务
+   * 被挂到 `alice` 的每步注入里。那次是靠我偶然 `project_list_tasks` 查了一眼才发现的
+   * ——**机制侧没有任何东西会比对这个归属**。这条方法就是那个缺失的比对点。
+   *
+   * 自愈（清指针）与落事件放在同一个事务里：只清不记 = 静默修正，等于把「曾经串过台」
+   * 这件事抹掉；只记不清 = 每一步都会重复报同一件事，变成噪音。
+   */
+  recordContextMismatch(input: { projectId: string; sessionId: string; taskId: string }): void {
+    assertProjectId(input.projectId, '记录注入归属不一致')
+    assertSessionId(input.sessionId, '记录注入归属不一致')
+    const ts = nowIso()
+    tx(this.db, () => {
+      this.appendEventInner(input.projectId, 'PROJECT_CONTEXT_MISMATCH', input.taskId, input.sessionId, {
+        reason: '会话行上的 assigned_task_id 指向别的项目的任务',
+        taskId: input.taskId,
+      })
+      this.db
+        .prepare(
+          `UPDATE project_sessions SET assigned_task_id = NULL
+           WHERE session_id = ? AND assigned_task_id = ?`,
+        )
+        .run(input.sessionId, input.taskId)
+      this.db.prepare('UPDATE project_sessions SET last_seen_at = ? WHERE session_id = ?').run(ts, input.sessionId)
+    })
   }
 
   private getTaskInner(taskId: string): Task | null {
@@ -1435,6 +1480,7 @@ export class ProjectStore {
    * 表列与 payload 不重复存同一份数据：序号只住列里，读时合并出来。
    */
   getSnapshot(projectId: string): Record<string, unknown> | null {
+    assertProjectId(projectId, '读项目快照')
     const r = this.db
       .prepare('SELECT snapshot_sequence, project_revision, payload, updated_at FROM project_snapshots WHERE project_id = ?')
       .get(projectId) as any

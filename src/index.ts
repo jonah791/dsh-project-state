@@ -360,6 +360,30 @@ export function apply(ctx: Context, config: Config): void {
       return decision
     }
 
+    // ── 对账：会话行上的任务指针若指向**别的项目**的任务，那是数据漂移 ──
+    //
+    // 派生（下面那段）保证「显示出来的」一定属于本项目，但派生**不能发现漂移**——
+    // 漂移留在库里，下一次谁再读这列就再串一次台。所以这里主动比一次：
+    // 不一致 ⇒ 落 PROJECT_CONTEXT_MISMATCH 事件 + 清掉那个指针（同一事务）。
+    // 修完之后它只会在「历史上真的串过台的会话」上触发一次，随后自愈，不产生每步噪音。
+    if (link.assignedTaskId !== null) {
+      const ptrTask = store.getTask(link.assignedTaskId)
+      if (ptrTask !== null && ptrTask.projectId !== link.projectId) {
+        try {
+          store.recordContextMismatch({
+            projectId: link.projectId,
+            sessionId,
+            taskId: ptrTask.taskId,
+          })
+        } catch {
+          // 对账失败不该影响模型调用——但它是异常，留一条日志而不是静默吞掉
+          ctx.logger?.warn?.(
+            `[project-state] 注入归属对账失败：task=${ptrTask.taskId} project=${link.projectId}`,
+          )
+        }
+      }
+    }
+
     // myTask 从**任务行**派生（本项目 + owner 是自己 + 未终结）。
     //
     // ⚠ 不读 `link.assignedTaskId`（2026-11-16 事故）：那是一列**裸任务 id、没有项目归属**，

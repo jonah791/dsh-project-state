@@ -620,8 +620,49 @@ test('缺 sessionId ⇒ 报「缺 sessionId」，不能崩成 SQLite parameter 4
   assert.equal(store.getTask('T1').status, 'ready', '被拒之后状态不能变')
 })
 
-test('appendEvent 传 undefined 的 actor 不崩（最后一关归一化）', () => {
+test('对账：会话指针指向别的项目的任务 ⇒ 落事件 + 清指针（不是静默忽略）', () => {
+  const { db, store } = setup()
+  store.createProject({ projectId: 'P002', title: '另一个项目', goal: 'g', goalSource: 'tests' })
+  store.createTask({ taskId: 'X1', projectId: 'P002', title: '别的项目的活' })
+
+  // 造出漂移：直接写库，模拟修复前 claimTask 的无条件覆盖
+  // （修复后公开路径已经写不出这个状态，但**库里可能还留着历史漂移行**——所以对账侧仍要能处理）
+  db.prepare('UPDATE project_sessions SET assigned_task_id = ? WHERE session_id = ?').run('X1', 'S100')
+  assert.equal(store.getSessionLink('S100').assignedTaskId, 'X1')
+
+  store.recordContextMismatch({ projectId: 'P001', sessionId: 'S100', taskId: 'X1' })
+
+  const hit = store.getEvents('P001').filter((e) => e.eventType === 'PROJECT_CONTEXT_MISMATCH')
+  assert.equal(hit.length, 1, '漂移必须落成事件，不能静默修正')
+  assert.equal(hit[0].taskId, 'X1')
+  assert.match(String(hit[0].data.reason), /assigned_task_id/)
+  assert.equal(
+    store.getSessionLink('S100').assignedTaskId,
+    null,
+    '指针必须被清掉——只记不清的话，下一步还会串同一个台',
+  )
+})
+
+test('缺 projectId ⇒ 报「缺 projectId」，不能崩成 SQLite parameter 1', () => {
   const { store } = setup()
+  // 2026-11-16 实测：漏传 projectId，`project_get_status` 报的是
+  // `Provided value cannot be bound to SQLite parameter 1`——缺参数错被报成数据库绑定错，
+  // 于是人会去查库、查 schema，而真因是调用少了一个字段。
+  for (const bad of [undefined, null, '', '   ']) {
+    assert.throws(
+      () => store.getSnapshot(bad),
+      (e) => e instanceof StateError && /缺 projectId/.test(e.message),
+      `getSnapshot projectId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+    assert.throws(
+      () => store.listTasks(bad),
+      (e) => e instanceof StateError && /缺 projectId/.test(e.message),
+      `listTasks projectId=${JSON.stringify(bad)} 必须报缺参数`,
+    )
+  }
+})
+
+test('appendEvent 传 undefined 的 actor 不崩（最后一关归一化）', () => {  const { store } = setup()
   // 防御纵深：就算有路径绕过 assertSessionId，落库这一关也不许把 undefined 送进 SQL
   const ev = store.appendEvent('P001', 'MANUAL_NOTE', { a: 1 }, undefined, undefined)
   assert.equal(ev.eventType, 'MANUAL_NOTE')
