@@ -587,6 +587,28 @@ function normPath(p: string): string {
  */
 export const DEFAULT_LEASE_MS = 30 * 60 * 1000
 
+/**
+ * `project_report_progress` 允许的 from → to 转移。
+ * - `claimTask` 是 ready → claimed 的唯一入口；`updateTask` 只在已 claimed 时允许同名续报。
+ * - completed / cancelled / failed 是终态汇点；重开必须走未来显式的恢复命令，不能借 report_progress 复活。
+ * - ready / draft 无人持有，可报阻塞或取消；不能直接跳到进行中、claimed 或 review。
+ * - blocked 的无主旧行可经 claimTask 接管（清阻塞三件套）；有主时恢复由 owner 报进度。
+ */
+export const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
+  draft: ['blocked', 'cancelled'],
+  ready: ['blocked', 'cancelled'],
+  claimed: ['claimed', 'in_progress', 'review', 'blocked', 'failed', 'cancelled'],
+  in_progress: ['in_progress', 'review', 'blocked', 'failed', 'cancelled'],
+  blocked: ['blocked', 'claimed', 'in_progress', 'review', 'failed', 'cancelled'],
+  review: ['in_progress', 'review', 'blocked', 'failed', 'cancelled'],
+  failed: [],
+  completed: [],
+  cancelled: [],
+}
+
+/** 仍处 ownership 期间、允许调用者主动交还的状态。 */
+const RELEASABLE_STATUSES: readonly TaskStatus[] = ['claimed', 'in_progress', 'blocked', 'review']
+
 export interface Task {
   taskId: string
   projectId: string
@@ -913,6 +935,9 @@ export class ProjectStore {
       } else {
         this.db.prepare('UPDATE project_sessions SET last_seen_at = ?, state = ? WHERE session_id = ?').run(ts, 'active', input.sessionId)
       }
+      // SESSION_ATTACHED 也是该项目的事件：刷新快照水位，别让 snapshot_sequence 永久落后。
+      // 更新已有 session 不追加事件，也顺手重算派生投影（幂等、不改变业务行）。
+      this.refreshSnapshotInner(input.projectId)
       return this.getSessionLinkInner(input.sessionId)!
     })
   }
@@ -1025,6 +1050,7 @@ export class ProjectStore {
         )
         .run(input.sessionId, input.taskId)
       this.db.prepare('UPDATE project_sessions SET last_seen_at = ? WHERE session_id = ?').run(ts, input.sessionId)
+      this.refreshSnapshotInner(input.projectId)
     })
   }
 
@@ -1077,26 +1103,58 @@ export class ProjectStore {
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
     assertRevision(input.expectedRevision, `任务 ${input.taskId}`)
     assertSessionId(input.sessionId, `认领任务 ${input.taskId}`)
-    if (!task.depsSatisfied) throw new StateError(`任务 ${input.taskId} 的前置依赖未完成，不能认领`)
     if (task.ownerSessionId !== null && task.ownerSessionId !== input.sessionId) {
-      throw new StateError(`任务 ${input.taskId} 已被 ${task.ownerSessionId} 认领（租约到 ${task.leaseExpiresAt ?? '无期'}）`)
+      const expired = task.leaseExpiresAt !== null && Date.parse(task.leaseExpiresAt) <= Date.now()
+      throw new StateError(`任务 ${input.taskId} 已被 ${task.ownerSessionId} 认领（租约到 ${task.leaseExpiresAt ?? '无期'}${expired ? '，已过期；先 project_reclaim_leases 回收' : ''}）`)
     }
-    const ts = nowIso()
+    const nowMs = Date.now()
+    const ts = new Date(nowMs).toISOString()
+    const active = task.status === 'claimed' || task.status === 'in_progress'
+    const renewal = active && task.ownerSessionId === input.sessionId
+    if (renewal) {
+      // 同 owner 只允许“续租”，不是重新认领；过期后回收权只归 reclaimExpiredLeases。
+      if (task.leaseExpiresAt !== null && Date.parse(task.leaseExpiresAt) <= nowMs) {
+        throw new StateError(`任务 ${input.taskId} 的租约已于 ${task.leaseExpiresAt} 过期——先 project_reclaim_leases 回收再认领`)
+      }
+      if (task.revision !== input.expectedRevision) {
+        throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
+      }
+    } else if ((task.status === 'ready' || task.status === 'draft' || task.status === 'blocked') && task.ownerSessionId === null) {
+      if (!task.depsSatisfied) throw new StateError(`任务 ${input.taskId} 的前置依赖未完成，不能认领`)
+    } else if (task.status === 'completed' || task.status === 'cancelled' || task.status === 'failed') {
+      throw new StateError(`任务 ${input.taskId} 已终结（${task.status}），不能复活为 claimed`)
+    } else {
+      throw new StateError(`任务 ${input.taskId} 当前 ${task.status}${task.ownerSessionId === null ? '' : '（owner=' + task.ownerSessionId + '）'}，不能认领；由 owner 先释放或继续报进度`)
+    }
     // 认领即签租约。**2026-11-16 之前这里没有这一行**，于是 `lease_expires_at` 是一列
     // 从来没有值的死列——报错文案「已被 X 认领（租约到 无期）」永远显示「无期」，
     // 而「认领者消失后任务永久卡死」也无从回收。同一件事的两半，缺一不可。
-    const expiresAt = new Date(Date.now() + DEFAULT_LEASE_MS).toISOString()
+    const expiresAt = new Date(nowMs + DEFAULT_LEASE_MS).toISOString()
     return tx(this.db, () => {
-      const res = this.db
-        .prepare(
-          `UPDATE project_tasks
-           SET status = 'claimed', owner_session_id = ?, lease_expires_at = ?,
-               revision = revision + 1, updated_at = ?
-           WHERE task_id = ? AND revision = ?`,
-        )
-        .run(input.sessionId, expiresAt, ts, input.taskId, input.expectedRevision)
+      const res = renewal
+        ? this.db
+            .prepare(
+              `UPDATE project_tasks SET lease_expires_at = ?, revision = revision + 1, updated_at = ?
+               WHERE task_id = ? AND revision = ? AND owner_session_id = ?
+                 AND status IN ('claimed', 'in_progress')
+                 AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+            )
+            .run(expiresAt, ts, input.taskId, input.expectedRevision, input.sessionId, ts)
+        : this.db
+            .prepare(
+              `UPDATE project_tasks
+               SET status = 'claimed', owner_session_id = ?, lease_expires_at = ?,
+                   blocked_reason = NULL, next_action = NULL, review_at = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE task_id = ? AND revision = ? AND owner_session_id IS NULL
+                 AND status IN ('ready', 'draft', 'blocked')`,
+            )
+            .run(input.sessionId, expiresAt, ts, input.taskId, input.expectedRevision)
       if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
-      this.appendEventInner(task.projectId, 'TASK_CLAIMED', input.taskId, input.sessionId, { leaseExpiresAt: expiresAt })
+      this.appendEventInner(task.projectId, 'TASK_CLAIMED', input.taskId, input.sessionId, {
+        leaseExpiresAt: expiresAt,
+        ...(renewal ? { renewal: true, status: task.status } : {}),
+      })
       // ⚠ 只在**同一项目**时写这一列：它是裸任务 id，没有项目归属。跨项目写入会把
       //   别的项目的任务挂到本项目的每步注入里（2026-11-16 实测：alice 的注入里出现
       //   probe-v42 的 p2）。任务归属的权威是 `project_tasks.owner_session_id`，
@@ -1107,6 +1165,103 @@ export class ProjectStore {
            WHERE session_id = ? AND project_id = ?`,
         )
         .run(input.taskId, input.sessionId, task.projectId)
+      this.refreshSnapshotInner(task.projectId)
+      return this.getTaskInner(input.taskId)!
+    })
+  }
+
+  /**
+   * 只追加证据、不改状态。任务行、revision 与 EVIDENCE_ATTACHED 事件同一事务提交，
+   * 让列表/完成/对账读到的证据与事件日志一致。无 owner 的未认领任务允许挂证据；
+   * 已有 owner 时只允许 owner 追加。expectedRevision 可选（兼容旧调用），给出即做 CAS。
+   */
+  attachEvidence(input: {
+    taskId: string
+    sessionId: string
+    evidence: string[]
+    expectedRevision?: number
+  }): Task {
+    assertSessionId(input.sessionId, `挂证据 ${String(input.taskId)}`)
+    const additions = [...new Set((Array.isArray(input.evidence) ? input.evidence : [])
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => x.trim())
+      .filter((x) => x !== ''))]
+    if (additions.length === 0) throw new StateError('挂证据至少需要一条非空内容')
+    if (input.expectedRevision !== undefined) assertRevision(input.expectedRevision, `任务 ${String(input.taskId)}`)
+    return tx(this.db, () => {
+      const task = this.getTaskInner(input.taskId)
+      if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
+      if (input.expectedRevision !== undefined && task.revision !== input.expectedRevision) {
+        throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
+      }
+      if (task.ownerSessionId !== null && task.ownerSessionId !== input.sessionId) {
+        throw new StateError(`任务 ${input.taskId} 属于 ${task.ownerSessionId}，${input.sessionId} 无权挂证据`)
+      }
+      if (task.status === 'completed' || task.status === 'cancelled' || task.status === 'failed') {
+        throw new StateError(`任务 ${input.taskId} 已终结（${task.status}），不能再追加证据`)
+      }
+      const fresh = additions.filter((entry) => !task.evidence.includes(entry))
+      if (fresh.length === 0) return task
+      const merged = [...task.evidence, ...fresh]
+      const ts = nowIso()
+      const res = this.db
+        .prepare(
+          `UPDATE project_tasks SET evidence = ?, revision = revision + 1, updated_at = ?
+           WHERE task_id = ? AND revision = ?`,
+        )
+        .run(JSON.stringify(merged), ts, input.taskId, task.revision)
+      if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, task.revision)
+      this.appendEventInner(task.projectId, 'EVIDENCE_ATTACHED', input.taskId, input.sessionId, { evidence: fresh })
+      this.refreshSnapshotInner(task.projectId)
+      return this.getTaskInner(input.taskId)!
+    })
+  }
+
+  /**
+   * 释放任务所有权。仅实际持有任务的 owner 可释放 claimed / in_progress / blocked / review；
+   * 行更新、TASK_RELEASED 事件、清会话指针、快照刷新全在同一事务。
+   * 释放后按依赖重新推导为 ready 或 draft，并清掉 owner/租约/阻塞三件套；completed/cancelled/failed 与无主行不可释放。
+   */
+  releaseTask(input: {
+    taskId: string
+    sessionId: string
+    expectedRevision: number
+  }): Task {
+    assertRevision(input.expectedRevision, `任务 ${String(input.taskId)}`)
+    assertSessionId(input.sessionId, `释放任务 ${String(input.taskId)}`)
+    return tx(this.db, () => {
+      const task = this.getTaskInner(input.taskId)
+      if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
+      if (task.revision !== input.expectedRevision) {
+        throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
+      }
+      if (task.ownerSessionId === null) {
+        throw new StateError(`任务 ${input.taskId} 当前无人持有，不能释放`)
+      }
+      if (task.ownerSessionId !== input.sessionId) {
+        throw new StateError(`任务 ${input.taskId} 属于 ${task.ownerSessionId}，${input.sessionId} 无权释放`)
+      }
+      if (!RELEASABLE_STATUSES.includes(task.status)) {
+        throw new StateError(`任务 ${input.taskId} 当前 ${task.status}，只有 claimed / in_progress / blocked / review 可释放（completed / cancelled / failed 终态不可重置）`)
+      }
+      const nextStatus: TaskStatus = task.depsSatisfied ? 'ready' : 'draft'
+      const ts = nowIso()
+      const res = this.db
+        .prepare(
+          `UPDATE project_tasks
+           SET status = ?, owner_session_id = NULL, lease_expires_at = NULL,
+               blocked_reason = NULL, next_action = NULL, review_at = NULL,
+               revision = revision + 1, updated_at = ?
+           WHERE task_id = ? AND revision = ? AND owner_session_id = ? AND status = ?`,
+        )
+        .run(nextStatus, ts, input.taskId, task.revision, input.sessionId, task.status)
+      if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
+      this.db.prepare('UPDATE project_sessions SET assigned_task_id = NULL WHERE assigned_task_id = ?').run(input.taskId)
+      this.appendEventInner(task.projectId, 'TASK_RELEASED', input.taskId, input.sessionId, {
+        previousStatus: task.status,
+        previousOwnerSessionId: task.ownerSessionId,
+        nextStatus,
+      })
       this.refreshSnapshotInner(task.projectId)
       return this.getTaskInner(input.taskId)!
     })
@@ -1138,14 +1293,24 @@ export class ProjectStore {
     if (task === null) throw new StateError(`任务 ${input.taskId} 不存在`)
     assertRevision(input.expectedRevision, `任务 ${input.taskId}`)
     assertSessionId(input.sessionId, `修改任务 ${input.taskId}`)
-    if (task.ownerSessionId !== null && task.ownerSessionId !== input.sessionId) {
-      throw new StateError(`任务 ${input.taskId} 属于 ${task.ownerSessionId}，${input.sessionId} 无权修改`)
-    }
     if (input.status === 'completed') {
       throw new StateError('不许直接把状态设成 completed——用 project_complete_task 提证据，由验收判定')
     }
     if (!MODEL_SETTABLE_STATUSES.includes(input.status)) {
       throw new StateError(`状态 ${input.status} 不可由模型设置（ready 由依赖推导）`)
+    }
+    if (!(TASK_TRANSITIONS[task.status] ?? []).includes(input.status)) {
+      throw new StateError(`任务 ${input.taskId} 不允许从 ${task.status} 变为 ${input.status}（状态机白名单；completed 只能由 completeTask，ready 来自依赖推导）`)
+    }
+    if (task.ownerSessionId === null) {
+      const unownedWrite = ((task.status === 'ready' || task.status === 'draft')
+        && (input.status === 'blocked' || input.status === 'cancelled'))
+        || (task.status === 'blocked' && (input.status === 'blocked' || input.status === 'cancelled'))
+      if (!unownedWrite) {
+        throw new StateError(`任务 ${input.taskId} 当前无 owner，${input.sessionId} 不能把它改成 ${input.status}；先 project_claim_task`)
+      }
+    } else if (task.ownerSessionId !== input.sessionId) {
+      throw new StateError(`任务 ${input.taskId} 属于 ${task.ownerSessionId}，${input.sessionId} 无权修改`)
     }
     // 阻塞三件套的两向硬判据（理由见参数注释）：两个方向都抛错，不做兜底
     const blocked = input.status === 'blocked' ? input.blocked : undefined
@@ -1165,6 +1330,7 @@ export class ProjectStore {
     // `null` 与「未来某个时刻」必须可区分：前者是「不占」，后者是「占着但快到期」。
     const wantedLease = input.status === 'in_progress' || input.status === 'claimed'
     const lease = wantedLease ? new Date(Date.now() + DEFAULT_LEASE_MS).toISOString() : null
+    const nextOwner = input.status === 'cancelled' || input.status === 'failed' ? null : task.ownerSessionId
     return tx(this.db, () => {
       // 三列只在 blocked 时有值；转为其他状态时**清空**。
       // 「当前为什么卡着」只有一个来源（本表），历史归事件日志（`TASK_BLOCKED` 事件的 data）——
@@ -1172,12 +1338,13 @@ export class ProjectStore {
       const res = this.db
         .prepare(
           `UPDATE project_tasks SET status = ?, revision = revision + 1, updated_at = ?,
-             blocked_reason = ?, next_action = ?, review_at = ?, lease_expires_at = ?
+             owner_session_id = ?, blocked_reason = ?, next_action = ?, review_at = ?, lease_expires_at = ?
            WHERE task_id = ? AND revision = ?`,
         )
         .run(
           input.status,
           ts,
+          nextOwner,
           blocked?.reason ?? null,
           blocked?.nextAction ?? null,
           blocked?.reviewAt ?? null,
@@ -1237,6 +1404,9 @@ export class ProjectStore {
     if (task.status !== 'review') {
       throw new StateError(`任务 ${input.taskId} 当前 ${task.status}，不能直接完成——先报到 review（自证），再申请完成`)
     }
+    if (task.ownerSessionId === null || task.ownerSessionId !== input.sessionId) {
+      throw new StateError(`任务 ${input.taskId} 当前 owner=${task.ownerSessionId ?? '无'}，只有持有它的 owner 才能申请完成`)
+    }
 
     // v4：真判验收条件。未通过的**拒绝完成**（fail-closed），不是警告。
     const project = this.getProject(task.projectId)
@@ -1251,10 +1421,13 @@ export class ProjectStore {
       // blocked note 里写的几个字——而自述正是机制要取代的东西。
       // 「从缺席推断有人试过」= 把没有证据当成证据是空。
       // 记这条事件后：拒绝是账本上的事实，**拒绝理由由机器写、不由执行者写**。
-      this.appendEventInner(task.projectId, 'TASK_ACCEPTANCE_REJECTED', input.taskId, input.sessionId, {
-        evidence: input.evidence,
-        failed: failed.map((f) => ({ condition: f.condition, detail: f.detail })),
-        declarative: declarative.map((r) => ({ condition: r.condition, detail: r.detail })),
+      tx(this.db, () => {
+        this.appendEventInner(task.projectId, 'TASK_ACCEPTANCE_REJECTED', input.taskId, input.sessionId, {
+          evidence: input.evidence,
+          failed: failed.map((f) => ({ condition: f.condition, detail: f.detail })),
+          declarative: declarative.map((r) => ({ condition: r.condition, detail: r.detail })),
+        })
+        this.refreshSnapshotInner(task.projectId)
       })
       throw new StateError(
         `任务的 ${failed.length} 条验收条件未通过，不能置为 completed：` +
@@ -1270,10 +1443,11 @@ export class ProjectStore {
       const res = this.db
         .prepare(
           `UPDATE project_tasks
-           SET status = 'completed', evidence = ?, revision = revision + 1, updated_at = ?
-           WHERE task_id = ? AND revision = ?`,
+           SET status = 'completed', evidence = ?, owner_session_id = NULL, lease_expires_at = NULL,
+               revision = revision + 1, updated_at = ?
+           WHERE task_id = ? AND revision = ? AND status = 'review' AND owner_session_id = ?`,
         )
-        .run(JSON.stringify(merged), ts, input.taskId, input.expectedRevision)
+        .run(JSON.stringify(merged), ts, input.taskId, input.expectedRevision, input.sessionId)
       if (Number(res.changes) === 0) throw new StaleRevisionError('task', input.taskId, input.expectedRevision)
       this.appendEventInner(task.projectId, 'TASK_COMPLETED', input.taskId, input.sessionId, {
         evidence: input.evidence,
@@ -1429,30 +1603,37 @@ export class ProjectStore {
       const task = this.toTask(r)
       const deps = task.dependencies
       const nextStatus: TaskStatus = this.depsSatisfiedInner(deps) ? 'ready' : 'draft'
-      reclaimed.push({
-        taskId: task.taskId,
-        title: task.title,
-        previousStatus: task.status,
-        nextStatus,
-        ownerSessionId: task.ownerSessionId,
-        leaseExpiredAt: task.leaseExpiresAt,
-        overdueMs: task.leaseExpiresAt === null ? null : Date.parse(now) - Date.parse(task.leaseExpiresAt),
-      })
       tx(this.db, () => {
-        this.db
+        const res = this.db
           .prepare(
             `UPDATE project_tasks
              SET status = ?, owner_session_id = NULL, lease_expires_at = NULL,
                  revision = revision + 1, updated_at = ?
-             WHERE task_id = ? AND revision = ?`,
+             WHERE task_id = ? AND revision = ? AND status IN ('claimed', 'in_progress')
+               AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
           )
-          .run(nextStatus, now, task.taskId, task.revision)
+          .run(nextStatus, now, task.taskId, task.revision, now)
+        if (Number(res.changes) === 0) return
+        if (task.ownerSessionId !== null) {
+          this.db
+            .prepare('UPDATE project_sessions SET assigned_task_id = NULL WHERE session_id = ? AND assigned_task_id = ?')
+            .run(task.ownerSessionId, task.taskId)
+        }
         this.appendEventInner(task.projectId, 'TASK_LEASE_RECLAIMED', task.taskId, null, {
           previousStatus: task.status,
           nextStatus,
           ownerSessionId: task.ownerSessionId,
           leaseExpiredAt: task.leaseExpiresAt,
           reclaimedAt: now,
+        })
+        reclaimed.push({
+          taskId: task.taskId,
+          title: task.title,
+          previousStatus: task.status,
+          nextStatus,
+          ownerSessionId: task.ownerSessionId,
+          leaseExpiredAt: task.leaseExpiresAt,
+          overdueMs: task.leaseExpiresAt === null ? null : Date.parse(now) - Date.parse(task.leaseExpiresAt),
         })
         this.refreshSnapshotInner(task.projectId)
       })
@@ -1633,10 +1814,8 @@ export class ProjectStore {
   }
 
   /**
-   * 读快照。**除了 payload，还要带回 `snapshot_sequence`**——恢复协议是
-   * 「载入快照 + 重放它之后的事件」（主人 2026-11-15 文档 §7 第 2 步），
-   * 而 payload 里没有事件序号，光有 counts 就不知道从哪续。
-   * 表列与 payload 不重复存同一份数据：序号只住列里，读时合并出来。
+   * 读快照。`snapshot_sequence` 是最近一次刷新时的最大项目事件序号（水位），
+   * 不是可以拿来做事件重放的游标：payload 来自当前行，且历史事件载荷并不完整。
    */
   getSnapshot(projectId: string): Record<string, unknown> | null {
     assertProjectId(projectId, '读项目快照')
@@ -1660,7 +1839,10 @@ export class ProjectStore {
     }
   }
 
-  /** 从事件全量重建快照——**这就是「快照可重建」的兑现**，也是恢复对账的工具。 */
+  /**
+   * 从**当前项目行与任务行**重算物化聚合，并盖上当前最大事件序号。
+   * 这不读取 `project_events` 做归约，也不能恢复只在事件里、不在行里的历史证据。
+   */
   rebuildSnapshot(projectId: string): Record<string, unknown> {
     return tx(this.db, () => {
       this.refreshSnapshotInner(projectId)

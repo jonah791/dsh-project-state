@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-state",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "项目状态中心：跨 Session 的项目权威状态（SQLite + 事件日志 + 快照投影），并把当前项目上下文每步注入给模型",
   "type": "module",
   "main": "lib/index.js",

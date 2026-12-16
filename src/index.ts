@@ -410,9 +410,12 @@ export function apply(ctx: Context, config: Config): void {
     return { kind: 'enter', messages: [...decision.messages, message] }
   })
 
-  /** 压缩结束 ⇒ 清标记，让下一轮重建上下文。**这是本插件相对压缩摘要的核心优势。** */
+  /**
+   * 成功压缩（出现 compaction/summary）⇒ 清标记，让下一轮重注一次。
+   * 仅用失败的 compaction/end{error} 不清：快照未被替换时重注同一块只是 token 噪音。
+   */
   ctx.on('session/event', (session: { id: string }, event: { type?: string }) => {
-    if (event?.type === 'compaction/end') injected.delete(session.id)
+    if (event?.type === 'compaction/summary') injected.delete(session.id)
   })
 
   // ───────────────────────── 工具 ─────────────────────────
@@ -627,13 +630,13 @@ export function apply(ctx: Context, config: Config): void {
     defineTool({
       name: 'project_report_progress',
       description:
-        '报进度：改状态（claimed/in_progress/review/blocked/failed/cancelled）并可附一句说明 + 证据。'
-        + '⚠ 不能设成 completed——完成要走 project_complete_task。',
+        '报进度：由 owner 按合法状态机改状态并可附说明/证据。首次认领用 project_claim_task；'
+        + 'completed 只能走 project_complete_task；completed/cancelled/failed 是终态，不能借本工具复活。',
       parameters: {
         taskId: { type: 'string', description: '任务 id' },
         sessionId: { type: 'string', description: '你的 session id' },
         revision: { type: 'number', description: '任务当前 revision' },
-        status: { type: 'string', description: `新状态（${TASK_STATUSES.filter((s) => s !== 'ready' && s !== 'completed').join(' / ')}）` },
+        status: { type: 'string', description: '新状态（in_progress / review / blocked / failed / cancelled；claimed 仅已认领续报，首次认领用 project_claim_task；不能设 draft/ready/completed）' },
         note: { type: 'string', description: '一句话说明（可空）' },
         evidence: { type: 'string', description: '证据，/ 分隔（可空）' },
       },
@@ -668,19 +671,22 @@ export function apply(ctx: Context, config: Config): void {
         taskId: { type: 'string', description: '任务 id' },
         sessionId: { type: 'string', description: '你的 session id' },
         evidence: { type: 'string', description: '证据，/ 分隔' },
+        revision: { type: 'number', description: '任务当前 revision（可选；给出则做 CAS，过期为 StaleRevision）' },
       },
       output: textOut(),
       execute: (async (args: any) => {
         try {
-          const t = store.getTask(args.taskId)
-          if (t === null) return { text: `❌ 任务 ${args.taskId} 不存在` }
           const ev = String(args.evidence ?? '')
             .split(/[;；\n]/)
             .map((x) => x.trim())
             .filter((x) => x !== '')
-          if (ev.length === 0) return { text: '❌ 没给证据' }
-          store.appendEvent(t.projectId, 'EVIDENCE_ATTACHED', { evidence: ev }, args.taskId, args.sessionId)
-          return { text: `✅ 已挂证据到 ${args.taskId}：${ev.join(' / ')}\n（注意：只挂证据不改状态）` }
+          const t = store.attachEvidence({
+            taskId: args.taskId,
+            sessionId: args.sessionId,
+            evidence: ev,
+            ...(args.revision !== undefined ? { expectedRevision: Number(args.revision) } : {}),
+          })
+          return { text: `✅ 已挂证据到 ${taskLine(t)}：${ev.join(' / ')}\n（只追加证据，不改状态；新证据的任务行与事件同事务更新，重复证据幂等）` }
         } catch (e) {
           return { text: renderError(e) }
         }
@@ -771,7 +777,7 @@ export function apply(ctx: Context, config: Config): void {
   tools.push(
     defineTool({
       name: 'project_release_task',
-      description: '释放任务所有权（交给别人 / 放弃）。释放后回到 ready，别人可认领。',
+      description: '释放任务所有权（交给别人 / 放弃）。仅实际 owner 可释放自己持有的 claimed/in_progress/blocked/review 任务；回 ready 或 draft 由依赖推导，终态不可重置。',
       parameters: {
         taskId: { type: 'string', description: '任务 id' },
         sessionId: { type: 'string', description: '你的 session id' },
@@ -780,22 +786,11 @@ export function apply(ctx: Context, config: Config): void {
       output: textOut(),
       execute: (async (args: any) => {
         try {
-          const t = store.getTask(args.taskId)
-          if (t === null) return { text: `❌ 任务 ${args.taskId} 不存在` }
-          if (t.revision !== Number(args.revision)) {
-            return { text: `❌ revision 过期（库里 ${t.revision}，你给 ${args.revision}）——先 project_list_tasks 取最新` }
-          }
-          store.appendEvent(t.projectId, 'TASK_RELEASED', {}, args.taskId, args.sessionId)
-          db.prepare(
-            `UPDATE project_tasks SET status = 'ready', owner_session_id = NULL,
-             revision = revision + 1, updated_at = ? WHERE task_id = ?`,
-          ).run(new Date().toISOString(), args.taskId)
-          db.prepare('UPDATE project_sessions SET assigned_task_id = NULL WHERE session_id = ? AND assigned_task_id = ?').run(
-            args.sessionId,
-            args.taskId,
-          )
-          store.rebuildSnapshot(t.projectId)
-          const after = store.getTask(args.taskId)!
+          const after = store.releaseTask({
+            taskId: args.taskId,
+            sessionId: args.sessionId,
+            expectedRevision: Number(args.revision),
+          })
           return { text: `✅ 已释放 ${taskLine(after)}` }
         } catch (e) {
           return { text: renderError(e) }
